@@ -19,16 +19,19 @@ use ratatui::{
 use std::fmt::Display;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let main_layout = if app.footer_input.is_some() || !app.message.is_empty() {
-        let [main, footer] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
-        draw_footer(f, app, footer);
-        main
-    } else {
-        f.area()
-    };
+    // The message and the input get a line each, above one another, so an error
+    // can be shown while the input it is about is still open. A footer line
+    // with nothing to show has no height, leaving its space to the main view.
+    let [main_area, message_area, input_area] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(u16::from(!app.message.is_empty())),
+        Constraint::Length(u16::from(app.footer_input.is_some())),
+    ])
+    .areas(f.area());
 
-    draw_main(f, app, main_layout);
+    draw_message(f, app, message_area);
+    draw_input(f, app, input_area);
+    draw_main(f, app, main_area);
 
     if app.mode.is_profile_selection() {
         draw_list_with_help(
@@ -325,29 +328,35 @@ fn draw_list_with_help<T: Display>(
     f.render_widget(help_widget, help_area);
 }
 
-fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
-    let line = if let Some(input) = &mut app.footer_input {
-        set_cursor(f, input, area);
-        input.update_width(area.width);
-        let prompt = Span::raw(&input.prompt);
-        let text = if matches!(app.mode, Mode::Search(_)) && app.search.no_match() {
-            Span::styled(input.to_string(), THEME.error)
-        } else {
-            Span::raw(input.to_string())
-        };
-        Line::from(vec![prompt, text])
-    } else if !app.message.is_empty() {
-        Line::from(Span::styled(
-            app.message.to_owned(),
-            match app.message.kind {
-                MessageKind::Info => Style::default(),
-                MessageKind::Error => THEME.error,
-                MessageKind::Warning => THEME.warning,
-            },
-        ))
-    } else {
-        unreachable!()
+fn draw_message(f: &mut Frame, app: &App, area: Rect) {
+    if app.message.is_empty() {
+        return;
+    }
+
+    let style = match app.message.kind {
+        MessageKind::Info => Style::default(),
+        MessageKind::Error => THEME.error,
+        MessageKind::Warning => THEME.warning,
     };
 
+    let line = Line::styled(app.message.as_str(), style);
+    f.render_widget(line, area);
+}
+
+fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some(input) = &mut app.footer_input else {
+        return;
+    };
+
+    set_cursor(f, input, area);
+    input.update_width(area.width);
+    let prompt = Span::raw(&input.prompt);
+    let text = if matches!(app.mode, Mode::Search(_)) && app.search.no_match() {
+        Span::styled(input.to_string(), THEME.error)
+    } else {
+        Span::raw(input.to_string())
+    };
+
+    let line = Line::from(vec![prompt, text]);
     f.render_widget(line, area);
 }

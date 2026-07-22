@@ -151,8 +151,12 @@ impl App {
             self.jump_to_match(Some(idx));
         } else {
             self.jump_to_match(self.search.start_idx);
-            self.message
-                .set_error_from_str(&format!("Pattern not found: {}", self.search.pattern));
+
+            // While the pattern is being typed, the input turns red instead.
+            if !matches!(self.mode, Mode::Search(_)) {
+                self.message
+                    .set_error_from_str(&format!("Pattern not found: {}", self.search.pattern));
+            }
         }
     }
 
