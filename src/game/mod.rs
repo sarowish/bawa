@@ -261,11 +261,19 @@ impl Games {
         })
     }
 
-    pub fn create_game(&mut self, name: &str, savefile_path: &Path) -> Result<()> {
+    /// Returns the directory of a new game with the given name, or an error if
+    /// a new game can't have that name.
+    pub fn new_game_path(name: &str) -> Result<PathBuf> {
         utils::validate_name(name)?;
 
         let path = utils::get_state_dir()?.join(name);
         utils::check_for_dup(&path)?;
+
+        Ok(path)
+    }
+
+    pub fn create_game(&mut self, name: &str, savefile_path: &Path) -> Result<()> {
+        let path = Self::new_game_path(name)?;
         std::fs::create_dir(&path)?;
 
         let mut game = Game::new(path);

@@ -266,6 +266,9 @@ impl App {
 
         match &state.step {
             Step::EnterName => {
+                // Check the name before asking for the path, so it can be fixed
+                // in its own input.
+                Games::new_game_path(&self.footer_input.as_ref().unwrap().text)?;
                 state.name = self.footer_input.take().map(|input| input.text);
                 state.step = Step::PresetOrManual(false);
             }
