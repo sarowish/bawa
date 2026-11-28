@@ -264,18 +264,15 @@ impl App {
     pub fn handle_game_creation(&mut self) -> Result<()> {
         let state = &mut self.game_creation;
 
-        let input = self.footer_input.take().map(|input| input.text);
-
         match &state.step {
             Step::EnterName => {
-                state.name = input;
+                state.name = self.footer_input.take().map(|input| input.text);
                 state.step = Step::PresetOrManual(false);
             }
-            Step::EnterPath => {
-                let path = PathBuf::from(input.unwrap());
-                Games::create_game(&mut self.games, state.name.as_ref().unwrap(), &path)?;
-                self.mode.select_previous();
-            }
+            Step::EnterPath => self.submit_input(|app, path| {
+                let name = app.game_creation.name.as_ref().unwrap();
+                Games::create_game(&mut app.games, name, Path::new(path))
+            })?,
             _ => unreachable!(),
         }
 
@@ -376,7 +373,20 @@ impl App {
         self.footer_input.take().unwrap().text
     }
 
-    pub fn abort_input(&mut self) {
+    /// Runs `action` with the input's text and closes the input if it
+    /// succeeds. If it fails, the input stays open so the text can be fixed.
+    pub fn submit_input(
+        &mut self,
+        action: impl FnOnce(&mut Self, &str) -> Result<()>,
+    ) -> Result<()> {
+        let text = self.footer_input.as_ref().unwrap().text.clone();
+        action(self, &text)?;
+        self.close_input();
+
+        Ok(())
+    }
+
+    pub fn close_input(&mut self) {
         self.mode.select_previous();
         self.footer_input = None;
     }
@@ -401,9 +411,8 @@ impl App {
         &mut entries[id]
     }
 
-    pub fn create_folder(&mut self, top_level: bool) -> Result<()> {
-        let file_name = self.extract_input();
-        utils::validate_name(&file_name)?;
+    pub fn create_folder(&mut self, file_name: &str, top_level: bool) -> Result<()> {
+        utils::validate_name(file_name)?;
         let node = self.context_node(top_level);
         let path = node.path.join(file_name);
         utils::check_for_dup(&path)?;
@@ -448,9 +457,8 @@ impl App {
         }
     }
 
-    pub fn rename_selected_entry(&mut self) -> Result<()> {
-        let new_name = self.extract_input();
-        utils::validate_name(&new_name)?;
+    pub fn rename_selected_entry(&mut self, new_name: &str) -> Result<()> {
+        utils::validate_name(new_name)?;
 
         let entry = self.selected_entry().unwrap();
         let old_path = &entry.path;

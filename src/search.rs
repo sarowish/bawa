@@ -178,7 +178,7 @@ impl App {
     }
 
     pub fn abort_search(&mut self) {
-        self.abort_input();
+        self.close_input();
         let idx = self.search.start_idx.take();
         self.jump_to_match(idx);
         self.search.pattern.clear();

@@ -407,32 +407,32 @@ fn handle_key_editing_mode(key: KeyEvent, app: &mut App) {
 }
 
 fn complete(app: &mut App) {
+    // A failure sets a new message, so an error from an earlier attempt with
+    // the input doesn't outlive a successful one.
+    app.message.clear();
+
     let res = match &app.mode {
-        Mode::EntryRenaming => app.rename_selected_entry(),
-        Mode::FolderCreation(top_level) => app.create_folder(*top_level),
-        Mode::GameCreation => {
-            if app.game_creation.edit {
-                let savefile_path = &app.extract_input();
-                let game = app.games.inner.get_selected_mut().unwrap();
-                game.set_savefile_path(savefile_path)
-            } else {
-                app.handle_game_creation()
-            }
+        Mode::EntryRenaming => app.submit_input(App::rename_selected_entry),
+        Mode::FolderCreation(top_level) => {
+            let top_level = *top_level;
+            app.submit_input(|app, name| app.create_folder(name, top_level))
         }
+        Mode::GameCreation if app.game_creation.edit => app.submit_input(|app, savefile_path| {
+            let game = app.games.inner.get_selected_mut().unwrap();
+            game.set_savefile_path(savefile_path)
+        }),
+        Mode::GameCreation => app.handle_game_creation(),
         Mode::GameRenaming => {
-            let new_name = app.extract_input();
-            app.games.rename_selected_game(&new_name)
+            app.submit_input(|app, new_name| app.games.rename_selected_game(new_name))
         }
         Mode::ProfileCreation => {
-            let name = &app.extract_input();
-            app.games.get_game_unchecked_mut().create_profile(name)
+            app.submit_input(|app, name| app.games.get_game_unchecked_mut().create_profile(name))
         }
-        Mode::ProfileRenaming => {
-            let new_name = app.extract_input();
+        Mode::ProfileRenaming => app.submit_input(|app, new_name| {
             app.games
                 .get_game_unchecked_mut()
-                .rename_selected_profile(&new_name)
-        }
+                .rename_selected_profile(new_name)
+        }),
         Mode::Search(..) => app.complete_search(),
         Mode::Normal
             if app.fuzzy_finder.is_active() && !app.fuzzy_finder.matched.items.is_empty() =>
@@ -468,7 +468,7 @@ fn abort(app: &mut App) {
             }
         }
         Mode::GameCreation => match app.game_creation.step {
-            Step::EnterName => app.abort_input(),
+            Step::EnterName => app.close_input(),
             Step::EnterPath => {
                 app.footer_input = None;
                 app.game_creation.step = Step::PresetOrManual(false);
@@ -479,7 +479,7 @@ fn abort(app: &mut App) {
         | Mode::FolderCreation(..)
         | Mode::ProfileCreation
         | Mode::ProfileRenaming
-        | Mode::GameRenaming => app.abort_input(),
+        | Mode::GameRenaming => app.close_input(),
         Mode::Search(_) => app.abort_search(),
         Mode::Normal => app.fuzzy_finder.reset(),
         Mode::Confirmation(_) => (),
