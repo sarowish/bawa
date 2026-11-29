@@ -270,7 +270,14 @@ impl Games {
 
         let mut game = Game::new(path);
         game.savefile_path = Some(savefile_path.to_owned());
-        game.write_state()?;
+
+        if let Err(error) = game.write_state() {
+            // A game without a state is broken, and its directory would make
+            // creating it again fail. Only an empty directory is removed, so
+            // anything put into it in the meantime isn't lost.
+            let _ = fs::remove_dir(&game.path);
+            return Err(error);
+        }
 
         self.pending_create = true;
 
