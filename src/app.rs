@@ -161,10 +161,21 @@ impl App {
                 }
                 _ => (),
             },
-            None => self.open_game_window(),
+            // Opening the game window resets what's open in it, such as an
+            // input, so only open it if it isn't already.
+            None if !self.is_in_game_window() => self.open_game_window(),
+            None => (),
         }
 
         Ok(())
+    }
+
+    fn is_in_game_window(&self) -> bool {
+        self.mode.is_game_selection()
+            || matches!(
+                &self.mode,
+                Mode::Confirmation(prompt) if matches!(prompt.context, ConfirmationContext::GameDeletion)
+            )
     }
 
     fn on_profile_event(&mut self, event: &FileSystemEvent) -> Result<()> {
