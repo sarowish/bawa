@@ -87,6 +87,11 @@ pub fn check_for_dup(path: &Path) -> Result<()> {
 }
 
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
+    // Otherwise `to` is reported as a duplicate of itself.
+    if from == to {
+        return Ok(());
+    }
+
     check_for_dup(to)?;
     Ok(fs::rename(from, to)?)
 }
