@@ -1,11 +1,11 @@
 use crate::{
     app::StatefulList,
-    entry::Entry,
-    tree::{NodeId, Tree},
+    entry::{Entry, EntryTree},
     utils,
     watcher::HandleFileSystemEvent,
 };
 use anyhow::Result;
+use bawa_core::tree::{NodeId, Tree};
 use profile::Profile;
 use std::{
     fmt::Display,

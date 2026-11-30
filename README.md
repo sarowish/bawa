@@ -63,7 +63,7 @@ Options:
 ```
 
 For default key bindings, press `ctrl-h` or `F1` in the app, or refer to
-the [example `config.toml` file](./example/config.toml).
+the [example `config.toml` file](./bawa/example/config.toml).
 
 ## Shell Completion
 
@@ -124,4 +124,4 @@ table will be checked for the configuration file:
 A different path can be specified with the `--config` flag. Configuration files can be ignored with
 the `--no-config` flag to launch the app with the default settings.
 
-A sample configuration file with the default settings can be found in [example/config.toml](./example/config.toml).
+A sample configuration file with the default settings can be found in [bawa/example/config.toml](./bawa/example/config.toml).

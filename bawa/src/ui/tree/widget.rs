@@ -1,5 +1,5 @@
 use super::item::TreeItem;
-use crate::tree::{
+use bawa_core::tree::{
     NodeId,
     traverse::{Edge, Traverse},
 };
@@ -48,11 +48,11 @@ impl<'a> Tree<'a> {
     }
 }
 
-impl<T> From<&crate::tree::Tree<T>> for Tree<'_>
+impl<T> From<&bawa_core::tree::Tree<T>> for Tree<'_>
 where
     T: Display,
 {
-    fn from(tree: &crate::tree::Tree<T>) -> Self {
+    fn from(tree: &bawa_core::tree::Tree<T>) -> Self {
         let mut items = Vec::new();
         let mut depth = 0;
 
@@ -61,7 +61,7 @@ where
                 Edge::Start(id) => {
                     let node = &tree[id];
                     let last_item =
-                        depth != 0 && node.next_sibling.is_none() && !node.has_children();
+                        depth != 0 && node.next_sibling().is_none() && !node.has_children();
                     items.push(TreeItem::new(id, depth, last_item, tree));
                     depth += 1;
                 }

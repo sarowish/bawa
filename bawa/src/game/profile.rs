@@ -1,8 +1,8 @@
 use super::state;
 use crate::entry::Entry;
-use crate::tree::Tree;
 use crate::utils;
 use anyhow::Result;
+use bawa_core::tree::Tree;
 use std::fmt::Display;
 use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};

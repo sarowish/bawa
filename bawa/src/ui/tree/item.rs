@@ -1,7 +1,5 @@
-use crate::{
-    config::OPTIONS,
-    tree::{NodeId, Tree},
-};
+use crate::config::OPTIONS;
+use bawa_core::tree::{NodeId, Tree};
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span, Text},

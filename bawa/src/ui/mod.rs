@@ -16,6 +16,7 @@ pub mod confirmation;
 mod draw;
 mod popup;
 mod scroller;
+pub mod tree;
 
 static ALTERNATE_SCREEN: Once = Once::new();
 

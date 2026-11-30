@@ -1,5 +1,5 @@
-use super::{state::TreeState, tree::Tree};
-use crate::tree::NodeId;
+use super::{state::TreeState, widget::Tree};
+use bawa_core::tree::NodeId;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -111,10 +111,8 @@ impl Tree<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::tree::{
-        NodeId,
-        widget::{item::TreeItem, state::TreeState, tree::Tree},
-    };
+    use crate::ui::tree::{item::TreeItem, state::TreeState, widget::Tree};
+    use bawa_core::tree::NodeId;
 
     #[test]
     fn selected_within_view() {

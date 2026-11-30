@@ -4,13 +4,11 @@ use std::ops::{Index, IndexMut};
 use traverse::{
     Ancestors, Children, Descendants, FollowingSiblings, PrecedingSiblings, Predecessors, Visible,
 };
-pub use widget::TreeState;
 
 mod id;
 mod node;
 mod relations;
 pub mod traverse;
-pub mod widget;
 
 macro_rules! skip_first {
     ($s:expr) => {{
@@ -30,7 +28,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::{Tree, NodeId};
+    /// # use bawa_core::tree::{Tree, NodeId};
     /// let mut tree = Tree::default();
     /// let id = tree.add_value(2);
     ///
@@ -46,7 +44,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::{Tree, NodeId};
+    /// # use bawa_core::tree::{Tree, NodeId};
     /// let mut tree = Tree::default();
     /// let id = tree.add_value(2);
     ///
@@ -65,7 +63,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::{Tree, Node, NodeId};
+    /// # use bawa_core::tree::{Tree, Node, NodeId};
     /// let mut tree = Tree::default();
     /// let r = tree.add_value(0);
     /// let a = tree.add_value(1);
@@ -105,7 +103,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let id = tree.add_value(2);
     ///
@@ -121,7 +119,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::{Tree, Node};
+    /// # use bawa_core::tree::{Tree, Node};
     /// let mut tree = Tree::default();
     /// let id = tree.add_node(Node::new(5));
     ///
@@ -137,7 +135,7 @@ impl<T> Tree<T> {
     ///
     /// # Examples
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -158,7 +156,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     ///
     /// let r = tree.add_value("r");
@@ -184,7 +182,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -214,7 +212,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -244,7 +242,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -274,7 +272,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     ///
     /// let r = tree.add_value("r");
@@ -307,7 +305,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -328,7 +326,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -384,7 +382,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -418,7 +416,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -444,7 +442,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -471,7 +469,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -499,7 +497,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
     /// let a = tree.add_value("a");
@@ -530,7 +528,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     ///
     /// let r = tree.add_value("r");
@@ -561,7 +559,7 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     ///
     /// let r = tree.add_value("r");

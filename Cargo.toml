@@ -1,14 +1,18 @@
-[package]
-name = "bawa"
+[workspace]
+resolver = "3"
+members = ["bawa", "bawa-core"]
+default-members = ["bawa"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "A TUI game save organizer"
 authors = ["Berke Enercan <berkeenercan@tutanota.com>"]
 repository = "https://github.com/sarowish/bawa"
 license = "MIT"
-readme = "README.md"
 
-[dependencies]
+[workspace.dependencies]
+bawa-core = { path = "bawa-core", version = "0.1.0" }
+
 anyhow = "1.0.102"
 bincode = "1.3.3"
 clap = "4.5.60"
@@ -29,6 +33,12 @@ tokio-util = "0.7.18"
 toml = "1.0.3"
 unicode-segmentation = "1.12.0"
 unicode-width = "0.2.2"
+
+[workspace.lints.clippy]
+must_use_candidate = "allow"
+missing_panics_doc = "allow"
+missing_errors_doc = "allow"
+return_self_not_must_use = "allow"
 
 [profile.release]
 lto = true

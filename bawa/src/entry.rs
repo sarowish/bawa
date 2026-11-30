@@ -1,8 +1,6 @@
-use crate::{
-    config::OPTIONS,
-    tree::{NodeId, Tree},
-};
+use crate::config::OPTIONS;
 use anyhow::Result;
+use bawa_core::tree::{NodeId, Tree};
 use std::{
     ffi::OsStr,
     fmt::Display,
@@ -85,9 +83,21 @@ impl Display for Entry {
     }
 }
 
-impl Tree<Entry> {
+/// Operations on a tree of entries.
+///
+/// This is a trait because `Tree` belongs to `bawa_core`, so `bawa` can't
+/// add inherent methods to it.
+pub trait EntryTree {
     /// Updates the paths of the entry and its descendants.
-    pub fn update_paths(&mut self, id: NodeId, new_path: &Path) -> Result<()> {
+    fn update_paths(&mut self, id: NodeId, new_path: &Path) -> Result<()>;
+
+    fn context(&self, id: NodeId) -> Option<NodeId>;
+
+    fn find_by_path(&self, path: &Path) -> Option<NodeId>;
+}
+
+impl EntryTree for Tree<Entry> {
+    fn update_paths(&mut self, id: NodeId, new_path: &Path) -> Result<()> {
         let path = self[id].path.clone();
 
         for id in self.descendants(id).collect::<Vec<NodeId>>() {
@@ -104,12 +114,12 @@ impl Tree<Entry> {
         Ok(())
     }
 
-    pub fn context(&self, id: NodeId) -> Option<NodeId> {
+    fn context(&self, id: NodeId) -> Option<NodeId> {
         self.get(id)
             .and_then(|node| node.is_folder.then_some(id).or(node.parent()))
     }
 
-    pub fn find_by_path(&self, path: &Path) -> Option<NodeId> {
+    fn find_by_path(&self, path: &Path) -> Option<NodeId> {
         self.iter_ids().find(|id| self[*id].path == path)
     }
 }

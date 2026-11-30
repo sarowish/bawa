@@ -1,5 +1,6 @@
-use crate::{app::App, tree::NodeId};
+use crate::app::App;
 use anyhow::Result;
+use bawa_core::tree::NodeId;
 use nucleo_matcher::Utf32String;
 
 pub struct Local {

@@ -7,7 +7,7 @@ use crate::{
     help::Help,
     input::Mode,
     message::Kind as MessageKind,
-    tree::widget::Tree,
+    ui::tree::Tree,
 };
 use ratatui::{
     Frame,

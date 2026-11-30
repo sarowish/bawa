@@ -1,9 +1,10 @@
 use super::CLAP_ARGS;
 use crate::{
     app::App,
+    entry::EntryTree,
     fuzzy_finder::picker::Local,
     game::{Game, Games},
-    tree::{TreeState, widget::Tree},
+    ui::tree::{Tree, TreeState},
     utils,
 };
 use anyhow::{Context, Result};

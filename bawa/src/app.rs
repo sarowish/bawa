@@ -1,6 +1,6 @@
 use crate::{
     config::{OPTIONS, options},
-    entry::Entry,
+    entry::{Entry, EntryTree},
     event::Event,
     fuzzy_finder::{
         FuzzyFinder,
@@ -15,10 +15,10 @@ use crate::{
     input::{self, Input, Mode},
     message::{Message, set_msg_if_error},
     search::Search,
-    tree::{Node, NodeId, Tree, TreeState},
     ui::{
         self,
         confirmation::{Context as ConfirmationContext, Prompt},
+        tree::TreeState,
     },
     utils,
     watcher::{
@@ -26,6 +26,7 @@ use crate::{
     },
 };
 use anyhow::Result;
+use bawa_core::tree::{Node, NodeId, Tree};
 use crossterm::event::{Event as CrosstermEvent, EventStream};
 use futures::StreamExt;
 use ratatui::widgets::ListState;

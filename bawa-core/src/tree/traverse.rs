@@ -150,8 +150,8 @@ impl Edge {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
-    /// # use bawa::tree::traverse::Edge;
+    /// # use bawa_core::tree::Tree;
+    /// # use bawa_core::tree::traverse::Edge;
     /// use std::iter::successors;
     ///
     /// let mut tree = Tree::default();
@@ -195,8 +195,8 @@ impl Edge {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
-    /// # use bawa::tree::traverse::Edge;
+    /// # use bawa_core::tree::Tree;
+    /// # use bawa_core::tree::traverse::Edge;
     /// use std::iter::successors;
     ///
     /// let mut tree = Tree::default();
@@ -250,8 +250,8 @@ impl Edge {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
-    /// # use bawa::tree::traverse::Edge;
+    /// # use bawa_core::tree::Tree;
+    /// # use bawa_core::tree::traverse::Edge;
     /// use std::iter::successors;
     ///
     /// let mut tree = Tree::default();
@@ -295,8 +295,8 @@ impl Edge {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
-    /// # use bawa::tree::traverse::Edge;
+    /// # use bawa_core::tree::Tree;
+    /// # use bawa_core::tree::traverse::Edge;
     /// use std::iter::successors;
     ///
     /// let mut tree = Tree::default();

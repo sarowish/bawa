@@ -1,4 +1,4 @@
-use crate::tree::{
+use bawa_core::tree::{
     NodeId, Tree,
     traverse::{Traverse, next_start},
 };
@@ -20,9 +20,9 @@ impl TreeState {
     ///
     /// # Examples
     /// ```
-    /// use bawa::tree::Tree;
-    /// use bawa::tree::NodeId;
-    /// use bawa::tree::TreeState;
+    /// use bawa_core::tree::Tree;
+    /// use bawa_core::tree::NodeId;
+    /// use bawa::ui::tree::TreeState;
     ///
     /// let mut tree = Tree::default();
     ///
@@ -62,8 +62,8 @@ impl TreeState {
     ///
     /// # Examples
     /// ```
-    /// use bawa::tree::TreeState;
-    /// use bawa::tree::NodeId;
+    /// use bawa::ui::tree::TreeState;
+    /// use bawa_core::tree::NodeId;
     ///
     /// let mut state = TreeState::default();
     /// state.select_unchecked(Some(NodeId::new(1)));
@@ -87,8 +87,8 @@ impl TreeState {
     /// # Examples
     ///
     /// ```
-    /// use bawa::tree::Tree;
-    /// use bawa::tree::TreeState;
+    /// use bawa_core::tree::Tree;
+    /// use bawa::ui::tree::TreeState;
     ///
     /// let mut tree = Tree::default();
     /// let r = tree.add_value("r");
@@ -136,8 +136,8 @@ impl TreeState {
     /// # Examples
     ///
     /// ```
-    /// use bawa::tree::Tree;
-    /// use bawa::tree::TreeState;
+    /// use bawa_core::tree::Tree;
+    /// use bawa::ui::tree::TreeState;
     ///
     /// let mut tree = Tree::default();
     ///
@@ -188,8 +188,8 @@ impl TreeState {
     /// # Examples
     ///
     /// ```
-    /// use bawa::tree::Tree;
-    /// use bawa::tree::TreeState;
+    /// use bawa_core::tree::Tree;
+    /// use bawa::ui::tree::TreeState;
     ///
     /// let mut tree = Tree::default();
     ///
@@ -206,7 +206,7 @@ impl TreeState {
     /// assert_eq!(state.selected, Some(a));
     /// ```
     pub fn select_first<T>(&mut self, tree: &Tree<T>) {
-        self.selected = tree.root().and_then(|node| node.first_child);
+        self.selected = tree.root().and_then(|node| node.first_child());
     }
 
     /// Selects the last visible item of the tree.
@@ -214,8 +214,8 @@ impl TreeState {
     /// # Examples
     ///
     /// ```
-    /// use bawa::tree::Tree;
-    /// use bawa::tree::TreeState;
+    /// use bawa_core::tree::Tree;
+    /// use bawa::ui::tree::TreeState;
     ///
     /// let mut tree = Tree::default();
     ///
@@ -235,11 +235,12 @@ impl TreeState {
     /// assert_eq!(state.selected, Some(b_c));
     /// ```
     pub fn select_last<T>(&mut self, tree: &Tree<T>) {
-        self.selected = std::iter::successors(tree.root().and_then(|node| node.last_child), |id| {
-            tree.get(*id)
-                .filter(|node| node.is_expanded())
-                .and_then(|node| node.last_child)
-        })
-        .last();
+        self.selected =
+            std::iter::successors(tree.root().and_then(|node| node.last_child()), |id| {
+                tree.get(*id)
+                    .filter(|node| node.is_expanded())
+                    .and_then(|node| node.last_child())
+            })
+            .last();
     }
 }

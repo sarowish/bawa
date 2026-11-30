@@ -1,5 +1,5 @@
 use super::{Game, profile::Profile};
-use crate::tree::{NodeId, Tree};
+use bawa_core::tree::{NodeId, Tree};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 
 #[derive(Deserialize)]

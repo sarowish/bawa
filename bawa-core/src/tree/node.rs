@@ -31,7 +31,7 @@ impl<T> Node<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     ///
     /// let mut tree = Tree::default();
     ///
@@ -52,7 +52,7 @@ impl<T> Node<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     ///
     /// let mut tree = Tree::default();
     ///
@@ -75,7 +75,7 @@ impl<T> Node<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     ///
     /// let mut tree = Tree::default();
     ///
@@ -97,7 +97,7 @@ impl<T> Node<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     ///
     /// let mut tree = Tree::default();
     ///
@@ -121,7 +121,7 @@ impl<T> Node<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa::tree::Tree;
+    /// # use bawa_core::tree::Tree;
     ///
     /// let mut tree = Tree::default();
     ///

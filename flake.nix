@@ -40,6 +40,12 @@
         bawa = craneLib.buildPackage {
           src = craneLib.cleanCargoSource ./.;
 
+          # The root manifest is a virtual workspace without a package name.
+          pname = "bawa";
+
+          # `default-members` would otherwise limit the check phase to `bawa`.
+          cargoTestExtraArgs = "--workspace";
+
           buildInputs = [ ];
         };
       in

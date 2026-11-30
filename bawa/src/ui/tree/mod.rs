@@ -1,7 +1,7 @@
 mod item;
 mod render;
 mod state;
-mod tree;
+mod widget;
 
 pub use state::TreeState;
-pub use tree::Tree;
+pub use widget::Tree;

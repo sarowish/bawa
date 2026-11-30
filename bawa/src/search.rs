@@ -1,5 +1,6 @@
-use crate::{app::App, config::OPTIONS, game::creation::Step, input::Mode, tree::NodeId};
+use crate::{app::App, config::OPTIONS, game::creation::Step, input::Mode};
 use anyhow::Result;
+use bawa_core::tree::NodeId;
 use nucleo_matcher::{
     Matcher, Utf32String,
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},

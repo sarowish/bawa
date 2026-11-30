@@ -99,6 +99,7 @@ name = "bawa"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bawa-core",
  "bincode",
  "clap",
  "clap_complete",
@@ -119,6 +120,10 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
 ]
+
+[[package]]
+name = "bawa-core"
+version = "0.1.0"
 
 [[package]]
 name = "bincode"
