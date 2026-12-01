@@ -1,4 +1,3 @@
-use super::CLAP_ARGS;
 use crate::{
     app::App,
     entry::EntryTree,
@@ -12,8 +11,8 @@ use clap::{ArgMatches, parser::ValueSource};
 use crossterm::style::Stylize;
 use std::path::PathBuf;
 
-pub fn handle_subcommands(app: &mut App) -> Result<bool> {
-    let res = match CLAP_ARGS.subcommand() {
+pub fn handle_subcommands(app: &mut App, args: &ArgMatches) -> Result<bool> {
+    let res = match args.subcommand() {
         Some(("list", args)) => handle_list_subcommand(app, args),
         Some(("load", args)) => handle_load_subcommand(app, args),
         Some(("import", args)) => handle_import_subcommand(app, args),
