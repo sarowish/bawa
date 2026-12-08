@@ -7,11 +7,11 @@ use self::{
     options::{Options, UserOptions},
 };
 use crate::utils;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::ArgMatches;
 use serde::Deserialize;
 use std::{
-    fs,
+    fs, io,
     path::PathBuf,
     sync::{LazyLock, OnceLock},
 };
@@ -58,23 +58,34 @@ fn config() -> &'static Config {
 }
 
 impl Config {
-    /// Loads the configuration file selected by the command line arguments,
-    /// or returns the defaults if it's disabled or can't be read.
+    /// Loads the configuration file selected by the command line arguments.
+    ///
+    /// Returns the defaults with `--no-config`, or when there's no file at
+    /// the default location. A file given with `--config` must be readable.
     pub fn load(args: &ArgMatches) -> Result<Self> {
-        let mut config = Self::default();
-
-        let config_path =
-            (!args.get_flag("no_config")).then_some(match args.get_one::<PathBuf>("config") {
-                Some(path) => path.to_owned(),
-                None => utils::get_config_dir()?.join(CONFIG_FILE),
-            });
-
-        let config_str = config_path.as_ref().map(fs::read_to_string);
-
-        if let Some(Ok(user_config)) = &config_str {
-            let user_config = toml::from_str::<UserConfig>(user_config)?;
-            config.merge(user_config)?;
+        if args.get_flag("no_config") {
+            return Ok(Self::default());
         }
+
+        let (path, is_default_path) = match args.get_one::<PathBuf>("config") {
+            Some(path) => (path.to_owned(), false),
+            None => (utils::get_config_dir()?.join(CONFIG_FILE), true),
+        };
+
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(e) if is_default_path && e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Couldn't read the configuration file {}.", path.display())
+                });
+            }
+        };
+
+        let mut config = Self::default();
+        config.merge(toml::from_str::<UserConfig>(&contents)?)?;
 
         Ok(config)
     }
@@ -138,5 +149,17 @@ mod tests {
     #[test]
     fn load_fails_on_an_invalid_file() {
         assert!(load_from("hide_extensions = ").is_err());
+    }
+
+    #[test]
+    fn load_fails_on_a_missing_file_given_with_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("config.toml");
+
+        let args = cli::build_command()
+            .try_get_matches_from(["bawa", "--config", missing.to_str().unwrap()])
+            .unwrap();
+
+        assert!(Config::load(&args).is_err());
     }
 }
