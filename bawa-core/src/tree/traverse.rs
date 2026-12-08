@@ -38,7 +38,15 @@ macro_rules! gen_iter {
             pub fn new(id: NodeId, tree: &'a Tree<T>) -> Self {
                 let new: fn(&Tree<T>, NodeId) -> (Option<NodeId>, Option<NodeId>) = $new;
                 let (head, tail) = new(tree, id);
-                Self { head, tail, tree }
+
+                // `tail` can be set when there is nothing to iterate, such as
+                // the parent's last child for the last child's following
+                // siblings.
+                Self {
+                    head,
+                    tail: head.and(tail),
+                    tree,
+                }
             }
         }
 
@@ -47,18 +55,32 @@ macro_rules! gen_iter {
 
             fn next(&mut self) -> Option<Self::Item> {
                 let next: fn(&Node<T>) -> Option<NodeId> = $next;
-                let node = self.head.take();
-                self.head = node.and_then(|id| next(&self.tree[id]));
-                node
+                let node = self.head.take()?;
+
+                // Both ends reached the same node, so it's the last one left.
+                if self.tail == Some(node) {
+                    self.tail = None;
+                } else {
+                    self.head = next(&self.tree[node]);
+                }
+
+                Some(node)
             }
         }
 
         impl<T> DoubleEndedIterator for $name<'_, T> {
             fn next_back(&mut self) -> Option<Self::Item> {
                 let prev: fn(&Node<T>) -> Option<NodeId> = $prev;
-                let node = self.tail.take();
-                self.tail = node.and_then(|id| prev(&self.tree[id]));
-                node
+                let node = self.tail.take()?;
+
+                // Both ends reached the same node, so it's the last one left.
+                if self.head == Some(node) {
+                    self.head = None;
+                } else {
+                    self.tail = prev(&self.tree[node]);
+                }
+
+                Some(node)
             }
         }
     };

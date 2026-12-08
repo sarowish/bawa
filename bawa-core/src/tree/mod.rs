@@ -650,4 +650,39 @@ mod tests {
 
         assert_eq!(iter.next(), None);
     }
+
+    #[test]
+    fn only_child_has_no_siblings_from_either_end() {
+        let mut tree = Tree::default();
+
+        let r = tree.add_value("r");
+        let a = tree.add_value("a");
+
+        tree.append(r, a);
+
+        assert_eq!(tree.following_siblings(a).next_back(), None);
+        assert_eq!(tree.preceding_siblings(a).next_back(), None);
+    }
+
+    #[test]
+    fn children_are_yielded_once_when_iterating_from_both_ends() {
+        let mut tree = Tree::default();
+
+        let r = tree.add_value("r");
+        let a = tree.add_value("a");
+        let b = tree.add_value("b");
+        let c = tree.add_value("c");
+
+        tree.append(r, a);
+        tree.append(r, b);
+        tree.append(r, c);
+
+        let mut iter = tree.children(r);
+
+        assert_eq!(iter.next(), Some(a));
+        assert_eq!(iter.next_back(), Some(c));
+        assert_eq!(iter.next(), Some(b));
+        assert_eq!(iter.next_back(), None);
+        assert_eq!(iter.next(), None);
+    }
 }
