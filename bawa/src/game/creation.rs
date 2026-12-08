@@ -1,63 +1,78 @@
 use crate::app::StatefulList;
-use anyhow::{Result, bail};
-use std::{fmt::Display, path::Path};
+#[cfg(any(target_os = "linux", windows))]
+use anyhow::Context;
+use anyhow::Result;
+use std::{
+    fmt::Display,
+    path::{Path, PathBuf},
+};
+
+/// Whether this system has presets. Presets find the save files of the
+/// Windows versions of the games, which run on Windows and, through Proton,
+/// on Linux.
+pub const PRESETS_AVAILABLE: bool = cfg!(any(target_os = "linux", windows));
 
 pub struct Preset {
     name: &'static str,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only Proton prefixes are named after it")
+    )]
     steam_app_id: &'static str,
     folder_name: &'static str,
     file_name: &'static str,
 }
 
+/// A folder in a Windows user's profile that games keep their saves in.
+#[derive(Clone, Copy)]
+enum WindowsFolder {
+    RoamingAppData,
+    Documents,
+}
+
 impl Preset {
     pub fn get_from_data_dir(&self) -> Result<Vec<String>> {
-        let main_directory = match dirs::data_dir() {
-            Some(mut path) => {
-                #[cfg(unix)]
-                {
-                    let components = [
-                        "Steam",
-                        "steamapps",
-                        "compatdata",
-                        self.steam_app_id,
-                        "pfx",
-                        "drive_c",
-                        "users",
-                        "steamuser",
-                        "AppData",
-                        "Roaming",
-                    ];
-                    path.extend(components);
-                }
-                path.join(self.folder_name)
-            }
-            None => bail!("Couldn't find data directory"),
-        };
-
-        self.get_savefiles(&main_directory)
+        self.get_savefiles(&self.windows_folder(WindowsFolder::RoamingAppData)?)
     }
 
     pub fn get_from_documents_dir(&self) -> Result<Vec<String>> {
-        #[cfg(unix)]
-        let documents_dir = match dirs::data_dir() {
-            Some(path) => path.join(format!(
-                "Steam/steamapps/compatdata/{}/pfx/drive_c/users/steamuser/Documents",
-                self.steam_app_id
-            )),
-            None => bail!("Couldn't find data directory"),
-        };
-        #[cfg(windows)]
-        let documents_dir = match dirs::document_dir() {
-            Some(path) => path,
-            None => bail!("Couldn't find documents directory"),
-        };
-
-        let main_directory = documents_dir.join(self.folder_name);
-
-        self.get_savefiles(&main_directory)
+        self.get_savefiles(&self.windows_folder(WindowsFolder::Documents)?)
     }
 
-    fn get_savefiles(&self, directory: &Path) -> Result<Vec<String>> {
+    /// Finds `folder` in the game's Proton prefix.
+    #[cfg(target_os = "linux")]
+    fn windows_folder(&self, folder: WindowsFolder) -> Result<PathBuf> {
+        let user_dir = dirs::data_dir()
+            .context("Couldn't find data directory")?
+            .join("Steam/steamapps/compatdata")
+            .join(self.steam_app_id)
+            .join("pfx/drive_c/users/steamuser");
+
+        Ok(user_dir.join(match folder {
+            WindowsFolder::RoamingAppData => "AppData/Roaming",
+            WindowsFolder::Documents => "Documents",
+        }))
+    }
+
+    #[cfg(windows)]
+    fn windows_folder(&self, folder: WindowsFolder) -> Result<PathBuf> {
+        match folder {
+            WindowsFolder::RoamingAppData => {
+                dirs::data_dir().context("Couldn't find data directory")
+            }
+            WindowsFolder::Documents => {
+                dirs::document_dir().context("Couldn't find documents directory")
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn windows_folder(&self, _folder: WindowsFolder) -> Result<PathBuf> {
+        anyhow::bail!("Presets are only available on Linux and Windows.")
+    }
+
+    fn get_savefiles(&self, windows_folder: &Path) -> Result<Vec<String>> {
+        let directory = windows_folder.join(self.folder_name);
         let mut paths = Vec::new();
         for entry in directory.read_dir()? {
             let mut path = entry?.path();
@@ -170,11 +185,12 @@ pub struct CreatingGame {
 }
 
 impl CreatingGame {
+    /// Starts editing the selected game's save-file path. Follow it with
+    /// `App::choose_save_file_path`.
     pub fn edit_path() -> Self {
         Self {
-            name: None,
             edit: true,
-            step: Step::PresetOrManual(false),
+            ..Self::default()
         }
     }
 

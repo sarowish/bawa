@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use super::{Input, Mode};
+use super::Mode;
 use crate::{
     app::{App, SaveFileError, StatefulList},
     commands::{
@@ -10,7 +10,7 @@ use crate::{
     fuzzy_finder::FuzzyFinder,
     game::{
         Games,
-        creation::{CreatingGame, Step},
+        creation::{CreatingGame, PRESETS_AVAILABLE, Step},
     },
     help::Help,
     message::set_msg_if_error,
@@ -124,6 +124,7 @@ fn handle_key_game_selection_mode(key: KeyEvent, app: &mut App) -> bool {
                 if games.get_selected().is_some() {
                     app.mode = Mode::GameCreation;
                     app.game_creation = CreatingGame::edit_path();
+                    app.choose_save_file_path();
                 }
             }
             GameSelectionCommand::Abort => abort(app),
@@ -160,35 +161,10 @@ fn handle_key_game_creation_mode(key: KeyEvent, app: &mut App) -> bool {
                         if *use_preset {
                             state.load_presets();
                         } else {
-                            let mut input = Input::new("Path: ");
-
-                            if state.edit {
-                                input.set_text(
-                                    &app.games
-                                        .inner
-                                        .get_selected()
-                                        .and_then(|game| game.savefile_path.clone())
-                                        .unwrap_or_default()
-                                        .to_string_lossy(),
-                                );
-                            }
-
-                            app.footer_input = Some(input);
-                            app.message.clear();
-                            state.step = Step::EnterPath;
+                            app.enter_save_file_path();
                         }
                     }
-                    GameSelectionCommand::Abort => {
-                        if state.edit {
-                            app.mode.select_previous();
-                        } else {
-                            state.step = Step::EnterName;
-                            let mut input = Input::new("Game Name: ");
-                            input.set_text(state.name.as_ref().unwrap());
-                            app.footer_input = Some(input);
-                            app.message.clear();
-                        }
-                    }
+                    GameSelectionCommand::Abort => app.leave_save_file_path(),
                     _ => (),
                 }
             } else if let Some(command) = KEY_BINDINGS.get(&key) {
@@ -471,7 +447,12 @@ fn abort(app: &mut App) {
             Step::EnterName => app.close_input(),
             Step::EnterPath => {
                 app.footer_input = None;
-                app.game_creation.step = Step::PresetOrManual(false);
+
+                if PRESETS_AVAILABLE {
+                    app.game_creation.step = Step::PresetOrManual(false);
+                } else {
+                    app.leave_save_file_path();
+                }
             }
             _ => unreachable!(),
         },

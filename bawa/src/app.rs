@@ -8,7 +8,7 @@ use crate::{
     },
     game::{
         Games,
-        creation::{CreatingGame, Step},
+        creation::{CreatingGame, PRESETS_AVAILABLE, Step},
         profile::Profile,
     },
     help::Help,
@@ -271,7 +271,7 @@ impl App {
                 // in its own input.
                 Games::new_game_path(&self.footer_input.as_ref().unwrap().text)?;
                 state.name = self.footer_input.take().map(|input| input.text);
-                state.step = Step::PresetOrManual(false);
+                self.choose_save_file_path();
             }
             Step::EnterPath => self.submit_input(|app, path| {
                 let name = app.game_creation.name.as_ref().unwrap();
@@ -281,6 +281,53 @@ impl App {
         }
 
         Ok(())
+    }
+
+    /// Starts choosing the game's save-file path: between a preset and
+    /// entering it, or, on systems without presets, by entering it.
+    pub fn choose_save_file_path(&mut self) {
+        if PRESETS_AVAILABLE {
+            self.game_creation.step = Step::PresetOrManual(false);
+        } else {
+            self.enter_save_file_path();
+        }
+    }
+
+    /// Asks for the save-file path, starting from the selected game's path
+    /// when editing it.
+    pub fn enter_save_file_path(&mut self) {
+        let mut input = Input::new("Path: ");
+
+        if self.game_creation.edit {
+            input.set_text(
+                &self
+                    .games
+                    .inner
+                    .get_selected()
+                    .and_then(|game| game.savefile_path.clone())
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+            );
+        }
+
+        self.footer_input = Some(input);
+        self.message.clear();
+        self.game_creation.step = Step::EnterPath;
+    }
+
+    /// Stops choosing the save-file path: goes back to the name input when
+    /// creating a game, and leaves the wizard when editing a game's path.
+    pub fn leave_save_file_path(&mut self) {
+        if self.game_creation.edit {
+            self.mode.select_previous();
+        } else {
+            let mut input = Input::new("Game Name: ");
+            input.set_text(self.game_creation.name.as_ref().unwrap());
+
+            self.footer_input = Some(input);
+            self.message.clear();
+            self.game_creation.step = Step::EnterName;
+        }
     }
 
     pub fn confirm_profile_selection(&mut self) {
