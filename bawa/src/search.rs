@@ -114,7 +114,7 @@ impl App {
             Context::Normal => {
                 let entries = self.games.get_entries().unwrap();
                 entries
-                    .visible(NodeId::root())
+                    .visible(NodeId::root(), |id| self.tree_state.expanded.contains(&id))
                     .map(|id| Utf32String::from(entries[id].to_string()))
                     .collect()
             }
@@ -202,7 +202,7 @@ impl App {
                 self.games
                     .get_entries()
                     .unwrap()
-                    .visible(NodeId::root())
+                    .visible(NodeId::root(), |id| self.tree_state.expanded.contains(&id))
                     .position(|id| id == selected)
             }),
             Context::ProfileSelection => self.games.get_profiles().state.selected(),
@@ -220,7 +220,11 @@ impl App {
         if let Some(idx) = idx {
             match self.mode.search_context() {
                 Context::Normal => {
-                    let mut visible = self.games.get_entries().unwrap().visible(NodeId::root());
+                    let mut visible = self
+                        .games
+                        .get_entries()
+                        .unwrap()
+                        .visible(NodeId::root(), |id| self.tree_state.expanded.contains(&id));
                     self.tree_state.select_unchecked(visible.nth(idx));
                     self.auto_mark_save_file();
                 }

@@ -1,10 +1,9 @@
-use crate::config::OPTIONS;
-use bawa_core::tree::{NodeId, Tree};
+use crate::{config::OPTIONS, entry::Entry};
+use bawa_core::tree::NodeId;
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span, Text},
 };
-use std::fmt::Display;
 
 pub struct TreeItem<'a> {
     pub content: Text<'a>,
@@ -13,31 +12,28 @@ pub struct TreeItem<'a> {
 }
 
 impl TreeItem<'_> {
-    pub fn new<T>(id: NodeId, depth: usize, last_item: bool, tree: &Tree<T>) -> Self
-    where
-        T: Display,
-    {
+    pub fn new(id: NodeId, depth: usize, last_item: bool, entry: &Entry, expanded: bool) -> Self {
         let indent_guides = if last_item {
             format!("{}  └ ", "  │ ".repeat(depth - 1))
         } else {
             "  │ ".repeat(depth)
         };
-        let folder = match tree[id].expanded {
-            Some(true) => format!(
+        let folder = match (entry.is_folder(), expanded) {
+            (true, true) => format!(
                 "{} {} ",
                 OPTIONS.icons.arrow_open, OPTIONS.icons.folder_open
             ),
-            Some(false) => format!(
+            (true, false) => format!(
                 "{} {} ",
                 OPTIONS.icons.arrow_closed, OPTIONS.icons.folder_closed
             ),
-            None => String::from(" "),
+            (false, _) => String::from(" "),
         };
 
         let line = Line::from(vec![
             Span::styled(indent_guides, Color::DarkGray),
             Span::raw(folder),
-            Span::raw(tree[id].to_string()),
+            Span::raw(entry.to_string()),
         ]);
 
         Self {

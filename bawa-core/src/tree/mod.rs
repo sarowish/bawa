@@ -49,10 +49,10 @@ impl<T> Tree<T> {
     /// let id = tree.add_value(2);
     ///
     /// if let Some(node) = tree.get_mut(id) {
-    ///     node.expanded = Some(true);
+    ///     node.value = 3;
     /// }
     ///
-    /// assert_eq!(tree.get(id).map(|node| node.is_expanded()), Some(true));
+    /// assert_eq!(tree.get(id).map(|node| node.value), Some(3));
     /// ```
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut Node<T>> {
         self.nodes.get_mut(id.index0())
@@ -554,7 +554,9 @@ impl<T> Tree<T> {
         Descendants::new(ancestor, self)
     }
 
-    /// Returns an iterator over the given node's visible descendants.
+    /// Returns an iterator over the given node's visible descendants: its
+    /// children, and below them the children of each node `is_expanded`
+    /// returns `true` for.
     ///
     /// # Examples
     ///
@@ -573,17 +575,25 @@ impl<T> Tree<T> {
     /// tree.append(a, a_d);
     /// tree.append(r, b);
     ///
-    /// tree[r].expanded = Some(true);
-    ///
-    /// let mut iter = tree.visible(r);
+    /// let mut iter = tree.visible(r, |_| false);
     ///
     /// assert_eq!(iter.next(), Some(a));
     /// assert_eq!(iter.next(), Some(b));
+    /// assert_eq!(iter.next(), None);
     ///
+    /// let mut iter = tree.visible(r, |id| id == a);
+    ///
+    /// assert_eq!(iter.next(), Some(a));
+    /// assert_eq!(iter.next(), Some(a_c));
+    /// assert_eq!(iter.next(), Some(a_d));
+    /// assert_eq!(iter.next(), Some(b));
     /// assert_eq!(iter.next(), None);
     /// ```
-    pub fn visible(&self, ancestor: NodeId) -> Visible<'_, T> {
-        skip_first!(Visible::new(ancestor, self))
+    pub fn visible<F>(&self, ancestor: NodeId, is_expanded: F) -> Visible<'_, T, F>
+    where
+        F: Fn(NodeId) -> bool,
+    {
+        skip_first!(Visible::new(ancestor, self, is_expanded))
     }
 }
 

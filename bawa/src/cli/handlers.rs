@@ -28,8 +28,6 @@ pub fn handle_subcommands(app: &mut App, args: &ArgMatches) -> Result<bool> {
 }
 
 pub fn handle_list_subcommand(app: &mut App, _args: &ArgMatches) -> Result<()> {
-    app.open_all_folds();
-
     let Some(profile) = app.games.get_profile() else {
         return Err(anyhow::anyhow!("No Profile is selected"));
     };
@@ -41,7 +39,7 @@ pub fn handle_list_subcommand(app: &mut App, _args: &ArgMatches) -> Result<()> {
         tree_state.active = entries.iter_ids().find(|id| entries[*id].path == path);
     }
 
-    for item in Tree::from(entries).items {
+    for item in Tree::from_entries(entries, |_| true).items {
         let spans = &item.content.iter().next().unwrap().spans;
 
         print!("{}", spans[0].content.dark_grey());

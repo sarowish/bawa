@@ -144,15 +144,21 @@ impl<T> Iterator for Descendants<'_, T> {
     }
 }
 
-pub struct Visible<'a, T>(Traverse<'a, T>);
+pub struct Visible<'a, T, F>(Traverse<'a, T, F>);
 
-impl<'a, T> Visible<'a, T> {
-    pub fn new(ancestor: NodeId, tree: &'a Tree<T>) -> Self {
-        Self(Traverse::new(ancestor, tree).visible())
+impl<'a, T, F> Visible<'a, T, F>
+where
+    F: Fn(NodeId) -> bool,
+{
+    pub fn new(ancestor: NodeId, tree: &'a Tree<T>, is_expanded: F) -> Self {
+        Self(Traverse::new(ancestor, tree).visible(is_expanded))
     }
 }
 
-impl<T> Iterator for Visible<'_, T> {
+impl<T, F> Iterator for Visible<'_, T, F>
+where
+    F: Fn(NodeId) -> bool,
+{
     type Item = NodeId;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -209,10 +215,11 @@ impl Edge {
     /// assert_eq!(edges.next(), None);
     /// ```
     pub fn next<T>(self, tree: &Tree<T>) -> Option<Self> {
-        self.next_helper(tree, false)
+        self.next_visible(tree, |_| true)
     }
 
-    /// Returns the next visible edge.
+    /// Returns the next edge, entering a node's children only if
+    /// `is_expanded` returns `true` for it.
     ///
     /// # Examples
     ///
@@ -236,9 +243,9 @@ impl Edge {
     /// tree.append(a_d, a_d_e);
     /// tree.append(r, b);
     ///
-    /// tree[r].expanded = Some(true);
-    ///
-    /// let mut edges = successors(Some(Edge::Start(r)), |edge| edge.next_visible(&tree));
+    /// let mut edges = successors(Some(Edge::Start(r)), |edge| {
+    ///     edge.next_visible(&tree, |id| id == r)
+    /// });
     ///
     /// assert_eq!(edges.next(), Some(Edge::Start(r)));
     /// assert_eq!(edges.next(), Some(Edge::Start(a)));
@@ -249,15 +256,15 @@ impl Edge {
     ///
     /// assert_eq!(edges.next(), None);
     /// ```
-    pub fn next_visible<T>(self, tree: &Tree<T>) -> Option<Self> {
-        self.next_helper(tree, true)
-    }
-
-    fn next_helper<T>(self, tree: &Tree<T>, skip_invisible: bool) -> Option<Self> {
+    pub fn next_visible<T>(
+        self,
+        tree: &Tree<T>,
+        is_expanded: impl Fn(NodeId) -> bool,
+    ) -> Option<Self> {
         match self {
-            Self::Start(id) => Some(&tree[id])
-                .filter(|node| !skip_invisible || node.is_expanded())
-                .and_then(|node| node.first_child)
+            Self::Start(id) => is_expanded(id)
+                .then_some(tree[id].first_child)
+                .flatten()
                 .map(Self::Start)
                 .or(Some(Self::End(id))),
             Self::End(id) => tree[id]
@@ -309,10 +316,11 @@ impl Edge {
     /// assert_eq!(edges.next(), None);
     /// ```
     pub fn prev<T>(self, tree: &Tree<T>) -> Option<Self> {
-        self.prev_helper(tree, false)
+        self.prev_visible(tree, |_| true)
     }
 
-    /// Returns the previous visible edge.
+    /// Returns the previous edge, entering a node's children only if
+    /// `is_expanded` returns `true` for it.
     ///
     /// # Examples
     ///
@@ -336,9 +344,9 @@ impl Edge {
     /// tree.append(a_d, a_d_e);
     /// tree.append(r, b);
     ///
-    /// tree[r].expanded = Some(true);
-    ///
-    /// let mut edges = successors(Some(Edge::End(r)), |edge| edge.prev_visible(&tree));
+    /// let mut edges = successors(Some(Edge::End(r)), |edge| {
+    ///     edge.prev_visible(&tree, |id| id == r)
+    /// });
     ///
     /// assert_eq!(edges.next(), Some(Edge::End(r)));
     /// assert_eq!(edges.next(), Some(Edge::End(b)));
@@ -349,45 +357,63 @@ impl Edge {
     ///
     /// assert_eq!(edges.next(), None);
     /// ```
-    pub fn prev_visible<T>(self, tree: &Tree<T>) -> Option<Self> {
-        self.prev_helper(tree, true)
-    }
-
-    fn prev_helper<T>(self, tree: &Tree<T>, skip_invisible: bool) -> Option<Self> {
+    pub fn prev_visible<T>(
+        self,
+        tree: &Tree<T>,
+        is_expanded: impl Fn(NodeId) -> bool,
+    ) -> Option<Self> {
         match self {
             Self::Start(id) => tree[id]
                 .previous_sibling
                 .map(Self::End)
                 .or(tree[id].parent.map(Self::Start)),
-            Self::End(id) => Some(&tree[id])
-                .filter(|node| !skip_invisible || node.is_expanded())
-                .and_then(|node| node.last_child)
+            Self::End(id) => is_expanded(id)
+                .then_some(tree[id].last_child)
+                .flatten()
                 .map(Self::End)
                 .or(Some(Self::Start(id))),
         }
     }
 }
 
-pub struct Traverse<'a, T> {
+pub struct Traverse<'a, T, F = fn(NodeId) -> bool> {
     tree: &'a Tree<T>,
+    root: NodeId,
     head: Option<Edge>,
     tail: Option<Edge>,
-    visible: bool,
+    is_expanded: F,
 }
 
 impl<'a, T> Traverse<'a, T> {
+    /// Traverses the subtree of `root`, entering every node.
     pub fn new(root: NodeId, tree: &'a Tree<T>) -> Self {
         Self {
             tree,
+            root,
             head: Some(Edge::Start(root)),
             tail: Some(Edge::End(root)),
-            visible: false,
+            is_expanded: |_| true,
         }
     }
+}
 
-    pub fn visible(mut self) -> Self {
-        self.visible = true;
-        self
+impl<'a, T, F> Traverse<'a, T, F>
+where
+    F: Fn(NodeId) -> bool,
+{
+    /// Enters a node below the root only if `is_expanded` returns `true` for
+    /// it. The root is always entered.
+    pub fn visible<G>(self, is_expanded: G) -> Traverse<'a, T, G>
+    where
+        G: Fn(NodeId) -> bool,
+    {
+        Traverse {
+            tree: self.tree,
+            root: self.root,
+            head: self.head,
+            tail: self.tail,
+            is_expanded,
+        }
     }
 
     pub fn from(mut self, id: NodeId) -> Self {
@@ -399,40 +425,38 @@ impl<'a, T> Traverse<'a, T> {
         self.tail = Some(Edge::Start(id));
         self
     }
+
+    fn enters(&self, id: NodeId) -> bool {
+        id == self.root || (self.is_expanded)(id)
+    }
 }
 
-impl<T> Iterator for Traverse<'_, T> {
+impl<T, F> Iterator for Traverse<'_, T, F>
+where
+    F: Fn(NodeId) -> bool,
+{
     type Item = Edge;
 
     fn next(&mut self) -> Option<Self::Item> {
         let current = self.head.take();
 
         self.head = current
-            .and_then(|edge| {
-                if self.visible {
-                    edge.next_visible(self.tree)
-                } else {
-                    edge.next(self.tree)
-                }
-            })
+            .and_then(|edge| edge.next_visible(self.tree, |id| self.enters(id)))
             .filter(|edge| Some(edge) != self.tail.as_ref());
 
         current
     }
 }
 
-impl<T> DoubleEndedIterator for Traverse<'_, T> {
+impl<T, F> DoubleEndedIterator for Traverse<'_, T, F>
+where
+    F: Fn(NodeId) -> bool,
+{
     fn next_back(&mut self) -> Option<Self::Item> {
         let current = self.tail.take();
 
         self.tail = current
-            .and_then(|edge| {
-                if self.visible {
-                    edge.prev_visible(self.tree)
-                } else {
-                    edge.prev(self.tree)
-                }
-            })
+            .and_then(|edge| edge.prev_visible(self.tree, |id| self.enters(id)))
             .filter(|edge| Some(edge) != self.head.as_ref());
 
         current

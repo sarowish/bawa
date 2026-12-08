@@ -8,7 +8,6 @@ pub struct Node<T> {
     pub(super) next_sibling: Option<NodeId>,
     pub(super) first_child: Option<NodeId>,
     pub(super) last_child: Option<NodeId>,
-    pub expanded: Option<bool>,
     pub value: T,
 }
 
@@ -21,7 +20,6 @@ impl<T> Node<T> {
             next_sibling: None,
             first_child: None,
             last_child: None,
-            expanded: None,
             value,
         }
     }
@@ -146,18 +144,6 @@ impl<T> Node<T> {
 
     pub fn non_root_parent(&self) -> Option<NodeId> {
         self.parent.filter(|id| *id != NodeId::root())
-    }
-
-    pub fn is_expanded(&self) -> bool {
-        self.expanded.is_some_and(|b| b)
-    }
-
-    pub fn is_collapsed(&self) -> bool {
-        self.expanded.is_some_and(|b| !b)
-    }
-
-    pub fn toggle_fold(&mut self) {
-        self.expanded = self.expanded.map(|t| !t);
     }
 }
 

@@ -1,10 +1,10 @@
 use super::item::TreeItem;
+use crate::entry::Entry;
 use bawa_core::tree::{
     NodeId,
     traverse::{Edge, Traverse},
 };
 use ratatui::{style::Style, widgets::Block};
-use std::fmt::Display;
 
 #[derive(Default)]
 pub struct Tree<'a> {
@@ -46,23 +46,26 @@ impl<'a> Tree<'a> {
         self.active_style = style;
         self
     }
-}
 
-impl<T> From<&bawa_core::tree::Tree<T>> for Tree<'_>
-where
-    T: Display,
-{
-    fn from(tree: &bawa_core::tree::Tree<T>) -> Self {
+    /// Lists the visible entries of `entries`, showing the children of each
+    /// folder `is_expanded` returns `true` for.
+    pub fn from_entries(
+        entries: &bawa_core::tree::Tree<Entry>,
+        is_expanded: impl Fn(NodeId) -> bool,
+    ) -> Self {
         let mut items = Vec::new();
         let mut depth = 0;
 
-        for edge in Traverse::new(NodeId::root(), tree).visible().skip(1) {
+        for edge in Traverse::new(NodeId::root(), entries)
+            .visible(&is_expanded)
+            .skip(1)
+        {
             match edge {
                 Edge::Start(id) => {
-                    let node = &tree[id];
+                    let node = &entries[id];
                     let last_item =
                         depth != 0 && node.next_sibling().is_none() && !node.has_children();
-                    items.push(TreeItem::new(id, depth, last_item, tree));
+                    items.push(TreeItem::new(id, depth, last_item, node, is_expanded(id)));
                     depth += 1;
                 }
                 Edge::End(_) => depth -= 1,

@@ -129,7 +129,7 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     };
 
     f.render_stateful_widget(
-        Tree::from(&profile.entries)
+        Tree::from_entries(&profile.entries, |id| app.tree_state.expanded.contains(&id))
             .block(
                 Block::default()
                     .borders(Borders::ALL)

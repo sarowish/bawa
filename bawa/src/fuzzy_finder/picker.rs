@@ -28,10 +28,8 @@ impl Picker for Local {
     }
 
     fn jump(&self, idx: usize, app: &mut App) {
-        app.tree_state.select(
-            Some(self.entries[idx].1),
-            app.games.get_entries_mut().unwrap(),
-        );
+        app.tree_state
+            .select(Some(self.entries[idx].1), app.games.get_entries().unwrap());
     }
 }
 
@@ -79,7 +77,7 @@ impl Picker for Global {
         app.games.get_profiles_mut().state.select(Some(profile_idx));
         app.confirm_profile_selection();
         app.tree_state
-            .select(Some(node_id), app.games.get_entries_mut().unwrap());
+            .select(Some(node_id), app.games.get_entries().unwrap());
     }
 }
 

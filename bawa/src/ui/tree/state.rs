@@ -10,6 +10,8 @@ pub struct TreeState {
     pub offset: usize,
     pub marked: HashSet<NodeId>,
     pub active: Option<NodeId>,
+    /// The folders whose children are shown.
+    pub expanded: HashSet<NodeId>,
 }
 
 impl TreeState {
@@ -35,21 +37,19 @@ impl TreeState {
     ///
     /// let mut state = TreeState::default();
     ///
-    /// assert!(!tree[a].is_expanded());
+    /// assert!(!state.expanded.contains(&a));
     ///
-    /// state.select(Some(a_b), &mut tree);
+    /// state.select(Some(a_b), &tree);
     ///
-    /// assert!(tree[a].is_expanded());
+    /// assert!(state.expanded.contains(&a));
     /// ```
-    pub fn select<T>(&mut self, id: Option<NodeId>, tree: &mut Tree<T>) {
+    pub fn select<T>(&mut self, id: Option<NodeId>, tree: &Tree<T>) {
         if let Some(id) = id {
             if tree.get(id).is_none() || tree.detached_from_root(id) {
                 return;
             }
 
-            for id in tree.ancestors(id).collect::<Vec<NodeId>>() {
-                tree[id].expanded = Some(true);
-            }
+            self.expanded.extend(tree.ancestors(id));
         }
 
         self.select_unchecked(id);
@@ -102,7 +102,7 @@ impl TreeState {
     /// tree.append(r, b);
     ///
     /// let mut state = TreeState::default();
-    /// tree[a].expanded = Some(true);
+    /// state.expanded.insert(a);
     ///
     /// state.select_next(&tree);
     /// assert_eq!(state.selected, Some(a));
@@ -112,7 +112,7 @@ impl TreeState {
     /// assert_eq!(state.selected, Some(b));
     /// state.select_next(&tree);
     /// assert_eq!(state.selected, Some(a));
-    /// tree[a].toggle_fold();
+    /// state.expanded.remove(&a);
     /// state.select_next(&tree);
     /// assert_eq!(state.selected, Some(b));
     /// ```
@@ -120,7 +120,7 @@ impl TreeState {
         if let Some(id) = self.selected {
             self.selected = next_start(
                 &mut Traverse::new(NodeId::root(), tree)
-                    .visible()
+                    .visible(|id| self.expanded.contains(&id))
                     .from(id)
                     .skip(1),
             );
@@ -153,7 +153,7 @@ impl TreeState {
     /// tree.append(r, b);
     ///
     /// let mut state = TreeState::default();
-    /// tree[a].expanded = Some(true);
+    /// state.expanded.insert(a);
     ///
     /// state.select_prev(&tree);
     /// assert_eq!(state.selected, Some(b));
@@ -163,7 +163,7 @@ impl TreeState {
     /// assert_eq!(state.selected, Some(a));
     /// state.select_prev(&tree);
     /// assert_eq!(state.selected, Some(b));
-    /// tree[a].toggle_fold();
+    /// state.expanded.remove(&a);
     /// state.select_prev(&tree);
     /// assert_eq!(state.selected, Some(a));
     /// ```
@@ -171,7 +171,7 @@ impl TreeState {
         if let Some(id) = self.selected {
             self.selected = next_start(
                 &mut Traverse::new(NodeId::root(), tree)
-                    .visible()
+                    .visible(|id| self.expanded.contains(&id))
                     .to(id)
                     .rev()
                     .skip(1),
@@ -229,7 +229,7 @@ impl TreeState {
     /// tree.append(b, b_c);
     ///
     /// let mut state = TreeState::default();
-    /// tree[b].expanded = Some(true);
+    /// state.expanded.insert(b);
     /// state.select_last(&tree);
     ///
     /// assert_eq!(state.selected, Some(b_c));
@@ -237,9 +237,10 @@ impl TreeState {
     pub fn select_last<T>(&mut self, tree: &Tree<T>) {
         self.selected =
             std::iter::successors(tree.root().and_then(|node| node.last_child()), |id| {
-                tree.get(*id)
-                    .filter(|node| node.is_expanded())
-                    .and_then(|node| node.last_child())
+                self.expanded
+                    .contains(id)
+                    .then(|| tree.get(*id).and_then(|node| node.last_child()))
+                    .flatten()
             })
             .last();
     }

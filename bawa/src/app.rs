@@ -198,22 +198,16 @@ impl App {
     }
 
     fn setup_state(&mut self) {
-        let profile = self.games.get_profile_mut();
-        let active_path = profile.as_deref().and_then(Profile::get_active_save_file);
+        let profile = self.games.get_profile();
+        let active_path = profile.and_then(Profile::get_active_save_file);
 
-        if let Some(entries) = profile.map(|profile| &mut profile.entries) {
+        if let Some(entries) = profile.map(|profile| &profile.entries) {
             self.tree_state = TreeState::default();
 
             for id in entries.iter_ids() {
-                let node = &mut entries[id];
-                node.expanded = node.is_folder().then_some(false);
-                if matches!(active_path, Some(ref path) if node.path == *path) {
+                if matches!(active_path, Some(ref path) if entries[id].path == *path) {
                     self.tree_state.active = Some(id);
                 }
-            }
-
-            if let Some(root) = entries.root_mut() {
-                root.toggle_fold();
             }
 
             self.tree_state.select_first(entries);
@@ -451,24 +445,13 @@ impl App {
             .unwrap_or(NodeId::root())
     }
 
-    pub fn context_node(&mut self, top_level: bool) -> &mut Node<Entry> {
-        let entries = self.games.get_entries_mut().unwrap();
-
-        let id = (!top_level)
-            .then_some(self.tree_state.selected.and_then(|id| entries.context(id)))
-            .flatten()
-            .unwrap_or(NodeId::root());
-
-        &mut entries[id]
-    }
-
     pub fn create_folder(&mut self, file_name: &str, top_level: bool) -> Result<()> {
         utils::validate_name(file_name)?;
-        let node = self.context_node(top_level);
-        let path = node.path.join(file_name);
+        let id = self.context_node_id(top_level);
+        let path = self.games.get_entries().unwrap()[id].path.join(file_name);
         utils::check_for_dup(&path)?;
         std::fs::create_dir(&path)?;
-        node.expanded = Some(true);
+        self.tree_state.expanded.insert(id);
 
         Ok(())
     }
@@ -558,7 +541,7 @@ impl App {
         }
 
         if moved_in || moved_outside > 0 {
-            entries[context_id].expanded = Some(true);
+            self.tree_state.expanded.insert(context_id);
         }
 
         if moved_outside > 0 {
@@ -634,22 +617,16 @@ impl App {
     }
 
     pub fn open_all_folds(&mut self) {
-        if let Some(entries) = self.games.get_entries_mut() {
-            entries.apply_to_nodes(|node| {
-                if let Some(expanded) = node.expanded.as_mut() {
-                    *expanded = true;
-                }
-            });
+        if let Some(entries) = self.games.get_entries() {
+            self.tree_state
+                .expanded
+                .extend(entries.iter_ids().filter(|id| entries[*id].is_folder()));
         }
     }
 
     pub fn close_all_folds(&mut self) {
-        if let Some(entries) = self.games.get_entries_mut() {
-            entries.apply_to_nodes(|node| {
-                if let Some(expanded) = node.expanded.as_mut() {
-                    *expanded = false;
-                }
-            });
+        if let Some(entries) = self.games.get_entries() {
+            self.tree_state.expanded.clear();
 
             if let Some(id) = self.tree_state.selected.and_then(|id| {
                 entries
@@ -668,16 +645,17 @@ impl App {
     }
 
     pub fn on_left(&mut self) {
-        let Some(entries) = self.games.get_entries_mut() else {
+        let Some(entries) = self.games.get_entries() else {
             return;
         };
 
         if let Some(id) = self.tree_state.selected.and_then(|id| {
-            let node = &entries[id];
-            node.is_expanded().then_some(id).or(node.non_root_parent())
+            (self.tree_state.expanded.contains(&id))
+                .then_some(id)
+                .or(entries[id].non_root_parent())
         }) {
             self.tree_state.select_unchecked(Some(id));
-            entries[id].toggle_fold();
+            self.tree_state.expanded.remove(&id);
         }
     }
 
@@ -688,10 +666,10 @@ impl App {
         }
     }
     pub fn on_right(&mut self) {
-        if let Some(entry) = self.selected_entry_mut()
-            && entry.is_collapsed()
+        if let Some(id) = self.tree_state.selected
+            && self.selected_entry().is_some_and(|entry| entry.is_folder())
         {
-            entry.toggle_fold();
+            self.tree_state.expanded.insert(id);
         }
     }
 
@@ -865,12 +843,14 @@ impl App {
             .clone()
             .ok_or(SaveFileError::MissingSaveFilePath)?;
 
-        let node = self.context_node(top_level);
-        let mut path = node.path.join(savefile_path.file_name().unwrap());
+        let id = self.context_node_id(top_level);
+        let mut path = self.games.get_entries().unwrap()[id]
+            .path
+            .join(savefile_path.file_name().unwrap());
         utils::make_path_unique(&mut path);
 
         std::fs::copy(&savefile_path, &path)?;
-        node.expanded = Some(true);
+        self.tree_state.expanded.insert(id);
 
         Ok(())
     }
@@ -952,12 +932,6 @@ impl HandleFileSystemEvent for App {
         if let Some(parent_id) = path.parent().and_then(|path| entries.find_by_path(path)) {
             let new = entries.add_value(Entry::new(path));
             entries.append(parent_id, new);
-
-            let node = &mut entries[new];
-
-            if node.is_folder() {
-                node.expanded = Some(false);
-            }
 
             if self
                 .tree_state
