@@ -128,6 +128,9 @@ pub fn is_64_bit_steam_id(dir_name: &str) -> bool {
         && dir_name.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Whether `dir_name` names a Steam account the way the games name their
+/// save folders: by the account's 64-bit Steam ID in decimal or hexadecimal,
+/// or by its 32-bit account ID in hexadecimal.
 pub fn is_steam_id(dir_name: &str) -> bool {
     const INDIVIDUAL_IDENTIFIER: u64 = 0x0110000100000000;
 
@@ -135,12 +138,18 @@ pub fn is_steam_id(dir_name: &str) -> bool {
         return true;
     }
 
+    // `from_str_radix` also accepts a leading `+`.
+    if !dir_name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
     let Ok(hex) = u64::from_str_radix(dir_name, 16) else {
-        return true;
+        return false;
     };
 
     is_64_bit_steam_id(&hex.to_string())
-        || is_64_bit_steam_id(&(hex + INDIVIDUAL_IDENTIFIER).to_string())
+        || u32::try_from(hex).is_ok_and(|account| {
+            is_64_bit_steam_id(&(u64::from(account) + INDIVIDUAL_IDENTIFIER).to_string())
+        })
 }
 
 #[derive(Default)]
@@ -180,5 +189,31 @@ impl CreatingGame {
         ];
 
         self.step = Step::Presets(StatefulList::with_items(presets));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_steam_id;
+
+    // 0x0110000100000000 + 10 = 76561197960265738, the Steam ID of the
+    // account with ID 10.
+
+    #[test]
+    fn is_steam_id_accepts_each_naming() {
+        assert!(is_steam_id("76561197960265738"));
+        assert!(is_steam_id("011000010000000a"));
+        assert!(is_steam_id("a"));
+    }
+
+    #[test]
+    fn is_steam_id_rejects_names_that_are_not_hexadecimal() {
+        assert!(!is_steam_id("Logs"));
+        assert!(!is_steam_id("+a"));
+    }
+
+    #[test]
+    fn is_steam_id_rejects_hexadecimal_too_large_for_an_account() {
+        assert!(!is_steam_id("ffffffffffffffff"));
     }
 }
