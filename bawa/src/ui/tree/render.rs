@@ -114,33 +114,28 @@ mod tests {
     use crate::ui::tree::{item::TreeItem, state::TreeState, widget::Tree};
     use bawa_core::tree::NodeId;
 
+    /// Returns a widget listing four items, and their ids.
+    fn widget_with_four_items() -> (Tree<'static>, Vec<NodeId>) {
+        let mut tree = bawa_core::tree::Tree::default();
+        let ids: Vec<_> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|value| tree.add_value(value))
+            .collect();
+
+        let items = ids.iter().map(|&id| TreeItem {
+            content: tree[id].to_string().into(),
+            style: Default::default(),
+            id,
+        });
+
+        (Tree::new(items.collect::<Vec<_>>()), ids)
+    }
+
     #[test]
     fn selected_within_view() {
-        let items = vec![
-            TreeItem {
-                content: "a".into(),
-                style: Default::default(),
-                id: NodeId::new(0),
-            },
-            TreeItem {
-                content: "b".into(),
-                style: Default::default(),
-                id: NodeId::new(1),
-            },
-            TreeItem {
-                content: "c".into(),
-                style: Default::default(),
-                id: NodeId::new(2),
-            },
-            TreeItem {
-                content: "d".into(),
-                style: Default::default(),
-                id: NodeId::new(3),
-            },
-        ];
-        let widget = Tree::new(items);
+        let (widget, ids) = widget_with_four_items();
         let mut state = TreeState::default();
-        state.select_unchecked(Some(NodeId::new(2)));
+        state.select_unchecked(Some(ids[2]));
 
         let (first, last) = widget.get_items_bounds(state.selected, 0, 3);
 
@@ -165,31 +160,9 @@ mod tests {
 
     #[test]
     fn selected_lower_than_offset() {
-        let items = vec![
-            TreeItem {
-                content: "a".into(),
-                style: Default::default(),
-                id: NodeId::new(0),
-            },
-            TreeItem {
-                content: "b".into(),
-                style: Default::default(),
-                id: NodeId::new(1),
-            },
-            TreeItem {
-                content: "c".into(),
-                style: Default::default(),
-                id: NodeId::new(2),
-            },
-            TreeItem {
-                content: "d".into(),
-                style: Default::default(),
-                id: NodeId::new(3),
-            },
-        ];
-        let widget = Tree::new(items);
+        let (widget, ids) = widget_with_four_items();
         let mut state = TreeState::default();
-        state.select_unchecked(Some(NodeId::new(1)));
+        state.select_unchecked(Some(ids[1]));
 
         let (first, last) = widget.get_items_bounds(state.selected, 3, 4);
 
@@ -199,31 +172,9 @@ mod tests {
 
     #[test]
     fn selected_higher_than_max_height() {
-        let items = vec![
-            TreeItem {
-                content: "a".into(),
-                style: Default::default(),
-                id: NodeId::new(0),
-            },
-            TreeItem {
-                content: "b".into(),
-                style: Default::default(),
-                id: NodeId::new(1),
-            },
-            TreeItem {
-                content: "c".into(),
-                style: Default::default(),
-                id: NodeId::new(2),
-            },
-            TreeItem {
-                content: "d".into(),
-                style: Default::default(),
-                id: NodeId::new(3),
-            },
-        ];
-        let widget = Tree::new(items);
+        let (widget, ids) = widget_with_four_items();
         let mut state = TreeState::default();
-        state.select_unchecked(Some(NodeId::new(2)));
+        state.select_unchecked(Some(ids[2]));
 
         let (first, last) = widget.get_items_bounds(state.selected, 0, 2);
 

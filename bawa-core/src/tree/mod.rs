@@ -1,6 +1,6 @@
 pub use id::NodeId;
 pub use node::Node;
-use std::ops::{Index, IndexMut};
+use std::{collections::HashMap, ops::Index};
 use traverse::{
     Ancestors, Children, Descendants, FollowingSiblings, PrecedingSiblings, Predecessors, Visible,
 };
@@ -19,7 +19,10 @@ macro_rules! skip_first {
 }
 
 pub struct Tree<T> {
-    nodes: Vec<Node<T>>,
+    /// The map's order is arbitrary, so nodes are never iterated through it.
+    /// Every walk starts from the root.
+    nodes: HashMap<NodeId, Node<T>, foldhash::fast::RandomState>,
+    root: Option<NodeId>,
 }
 
 impl<T> Tree<T> {
@@ -28,77 +31,22 @@ impl<T> Tree<T> {
     /// # Examples
     ///
     /// ```
-    /// # use bawa_core::tree::{Tree, NodeId};
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     /// let id = tree.add_value(2);
+    ///
+    /// let mut other_tree = Tree::default();
+    /// let other_id = other_tree.add_value(2);
     ///
     /// assert!(tree.get(id).is_some());
-    /// assert!(tree.get(NodeId::new(10)).is_none());
+    /// assert!(tree.get(other_id).is_none());
     /// ```
     pub fn get(&self, id: NodeId) -> Option<&Node<T>> {
-        self.nodes.get(id.index0())
+        self.nodes.get(&id)
     }
 
-    /// Returns a mutable reference to the node with the given id or `None` if there is no such node.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use bawa_core::tree::{Tree, NodeId};
-    /// let mut tree = Tree::default();
-    /// let id = tree.add_value(2);
-    ///
-    /// if let Some(node) = tree.get_mut(id) {
-    ///     node.value = 3;
-    /// }
-    ///
-    /// assert_eq!(tree.get(id).map(|node| node.value), Some(3));
-    /// ```
-    pub fn get_mut(&mut self, id: NodeId) -> Option<&mut Node<T>> {
-        self.nodes.get_mut(id.index0())
-    }
-
-    /// Returns the id of the given `Node` or `None` if there is no such node.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use bawa_core::tree::{Tree, Node, NodeId};
-    /// let mut tree = Tree::default();
-    /// let r = tree.add_value(0);
-    /// let a = tree.add_value(1);
-    /// let b = tree.add_value(2);
-    ///
-    /// let node = &tree[a];
-    ///
-    /// assert_eq!(tree.get_id(node), Some(a));
-    /// ```
-    pub fn get_id(&self, node: &Node<T>) -> Option<NodeId> {
-        let range = self.nodes.as_ptr_range();
-        let p = node as *const Node<T>;
-
-        if !range.contains(&p) {
-            return None;
-        }
-
-        let idx = (p as usize - range.start as usize) / std::mem::size_of::<Node<T>>();
-        Some(NodeId::new(idx))
-    }
-
-    pub fn root(&self) -> Option<&Node<T>> {
-        self.nodes.first()
-    }
-
-    pub fn root_mut(&mut self) -> Option<&mut Node<T>> {
-        self.nodes.first_mut()
-    }
-
-    pub fn empty(&mut self) {
-        self.nodes.drain(..);
-    }
-
-    /// Creates a node with the given value and adds it to the tree. Returns the [`NodeId`] assigned
-    /// to it.
+    /// Returns a mutable reference to the value of the node with the given id or `None` if there
+    /// is no such node.
     ///
     /// # Examples
     ///
@@ -107,28 +55,88 @@ impl<T> Tree<T> {
     /// let mut tree = Tree::default();
     /// let id = tree.add_value(2);
     ///
-    /// assert_eq!(*tree[id], 2);
+    /// if let Some(value) = tree.get_mut(id) {
+    ///     *value = 3;
+    /// }
+    ///
+    /// assert_eq!(*tree[id], 3);
     /// ```
-    pub fn add_value(&mut self, value: T) -> NodeId {
-        let node = Node::new(value);
-        self.add_node(node)
+    pub fn get_mut(&mut self, id: NodeId) -> Option<&mut T> {
+        self.nodes.get_mut(&id).map(|node| &mut node.value)
     }
 
-    /// Adds the given node to the tree. Returns the [`NodeId`] assigned to it.
+    /// Returns `true` if the tree has a node with the given id.
+    pub fn contains(&self, id: NodeId) -> bool {
+        self.nodes.contains_key(&id)
+    }
+
+    /// Returns the node with the given id, for changing its relations.
+    ///
+    /// # Panics
+    ///
+    /// If the tree has no node with the given id.
+    fn node_mut(&mut self, id: NodeId) -> &mut Node<T> {
+        self.nodes.get_mut(&id).expect(NO_SUCH_NODE)
+    }
+
+    /// Returns the id of the root node, or `None` if the tree is empty.
+    pub fn root(&self) -> Option<NodeId> {
+        self.root
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Removes every node. Ids of the removed nodes don't find the nodes
+    /// added afterwards.
     ///
     /// # Examples
     ///
     /// ```
-    /// # use bawa_core::tree::{Tree, Node};
+    /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let id = tree.add_node(Node::new(5));
+    /// let r = tree.add_value("r");
     ///
-    /// assert_eq!(*tree[id], 5);
+    /// tree.clear();
+    /// assert!(tree.is_empty());
+    ///
+    /// let new_r = tree.add_value("r");
+    /// assert!(!tree.contains(r));
+    /// assert_eq!(tree.root(), Some(new_r));
     /// ```
-    pub fn add_node(&mut self, node: Node<T>) -> NodeId {
-        let id = NodeId::new(self.nodes.len());
-        self.nodes.push(node);
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.root = None;
+    }
+
+    /// Creates a node with the given value and adds it to the tree. Returns the [`NodeId`] assigned
+    /// to it. The first node added to an empty tree becomes its root.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use bawa_core::tree::Tree;
+    /// let mut tree = Tree::default();
+    /// let r = tree.add_value(1);
+    /// let a = tree.add_value(2);
+    ///
+    /// assert_eq!(*tree[a], 2);
+    /// assert_eq!(tree.root(), Some(r));
+    /// ```
+    pub fn add_value(&mut self, value: T) -> NodeId {
+        let id = NodeId::new();
+        self.nodes.insert(id, Node::new(value));
+        self.root.get_or_insert(id);
         id
+    }
+
+    /// Returns the id of the node's parent, unless the parent is the root or
+    /// there's no such node.
+    pub fn non_root_parent(&self, id: NodeId) -> Option<NodeId> {
+        self.get(id)?
+            .parent
+            .filter(|parent| Some(*parent) != self.root)
     }
 
     /// Sets [new](NodeId) as [parent](NodeId)'s last child.
@@ -258,7 +266,7 @@ impl<T> Tree<T> {
     /// assert!(tree[b].previous_sibling().is_none());
     /// ```
     pub fn detach(&mut self, id: NodeId) {
-        let node = &mut self[id];
+        let node = self.node_mut(id);
         let parent = node.parent.take();
         let prev = node.previous_sibling.take();
         let next = node.next_sibling.take();
@@ -318,10 +326,11 @@ impl<T> Tree<T> {
     pub fn detached_from_root(&self, id: NodeId) -> bool {
         Ancestors::new(id, self)
             .last()
-            .is_some_and(|id| id != NodeId::root())
+            .is_some_and(|id| Some(id) != self.root)
     }
 
-    /// Returns an iterator over the ids of the nodes.
+    /// Returns an iterator over the ids of the nodes attached to the root, starting with the root
+    /// and going depth-first.
     ///
     /// # Examples
     ///
@@ -356,25 +365,15 @@ impl<T> Tree<T> {
     ///
     /// assert_eq!(iter.next(), None);
     /// ```
-    pub fn iter_ids(&self) -> impl Iterator<Item = NodeId> + use<T> {
-        self.descendants(NodeId::root())
-            .collect::<Vec<NodeId>>()
+    pub fn iter_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.root
             .into_iter()
+            .flat_map(|root| self.descendants(root))
     }
 
     /// Returns an iterator over the nodes.
     pub fn iter_nodes(&self) -> impl Iterator<Item = &Node<T>> {
         self.iter_ids().map(|id| &self[id])
-    }
-
-    /// Executes the given closure for each node excluding root.
-    pub fn apply_to_nodes<F>(&mut self, mut f: F)
-    where
-        F: FnMut(&mut Node<T>),
-    {
-        self.iter_ids().skip(1).for_each(|id| {
-            f(&mut self[id]);
-        });
     }
 
     /// Returns an iterator over [parent](NodeId)'s children.
@@ -600,42 +599,40 @@ impl<T> Tree<T> {
 impl<T> Default for Tree<T> {
     fn default() -> Self {
         Self {
-            nodes: Vec::default(),
+            nodes: HashMap::default(),
+            root: None,
         }
     }
 }
 
+const NO_SUCH_NODE: &str = "the tree has no node with this id: it was removed or is another tree's";
+
 impl<T> Index<NodeId> for Tree<T> {
     type Output = Node<T>;
 
+    /// # Panics
+    ///
+    /// If the tree has no node with the given id.
     fn index(&self, index: NodeId) -> &Self::Output {
-        &self.nodes[index.index0()]
-    }
-}
-
-impl<T> IndexMut<NodeId> for Tree<T> {
-    fn index_mut(&mut self, index: NodeId) -> &mut Self::Output {
-        &mut self.nodes[index.index0()]
-    }
-}
-
-impl<T> Index<usize> for Tree<T> {
-    type Output = Node<T>;
-
-    fn index(&self, index: usize) -> &Self::Output {
-        &self.nodes[index]
-    }
-}
-
-impl<T> IndexMut<usize> for Tree<T> {
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        &mut self.nodes[index]
+        self.nodes.get(&index).expect(NO_SUCH_NODE)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::tree::Tree;
+
+    #[test]
+    #[should_panic(expected = "the tree has no node with this id")]
+    fn indexing_with_another_trees_id_panics() {
+        let mut tree = Tree::default();
+        tree.add_value("r");
+
+        let mut other_tree = Tree::default();
+        let other_r = other_tree.add_value("r");
+
+        let _ = &tree[other_r];
+    }
 
     #[test]
     fn swap_nodes() {

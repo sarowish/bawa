@@ -1,24 +1,14 @@
-use std::num::NonZeroUsize;
+use std::num::NonZeroU64;
 
+/// Identifies a node of a [`Tree`](super::Tree).
+///
+/// No two nodes get the same id in a process, even in different trees. An id
+/// of a node that's gone, or of another tree's node, never finds a node.
 #[derive(PartialEq, Eq, Hash, Debug, Clone, Copy)]
-pub struct NodeId {
-    id: NonZeroUsize,
-}
+pub struct NodeId(NonZeroU64);
 
 impl NodeId {
-    pub fn new(index0: usize) -> Self {
-        Self {
-            id: NonZeroUsize::new(index0.wrapping_add(1)).unwrap(),
-        }
-    }
-
-    pub const fn root() -> Self {
-        Self {
-            id: NonZeroUsize::new(1).unwrap(),
-        }
-    }
-
-    pub fn index0(self) -> usize {
-        self.id.get() - 1
+    pub(super) fn new() -> Self {
+        Self(crate::id::next())
     }
 }

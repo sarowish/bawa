@@ -53,13 +53,13 @@ impl<'a> Tree<'a> {
         entries: &bawa_core::tree::Tree<Entry>,
         is_expanded: impl Fn(NodeId) -> bool,
     ) -> Self {
+        let Some(root) = entries.root() else {
+            return Self::default();
+        };
         let mut items = Vec::new();
         let mut depth = 0;
 
-        for edge in Traverse::new(NodeId::root(), entries)
-            .visible(&is_expanded)
-            .skip(1)
-        {
+        for edge in Traverse::new(root, entries).visible(&is_expanded).skip(1) {
             match edge {
                 Edge::Start(id) => {
                     let node = &entries[id];

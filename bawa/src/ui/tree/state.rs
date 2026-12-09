@@ -15,15 +15,13 @@ pub struct TreeState {
 }
 
 impl TreeState {
-    /// Sets the node with the given `id` as the selected item.
+    /// Sets the node with the given `id` as the selected item and expands its ancestors.
     ///
-    /// Sets to `None` if no node is selected. Expands ancestor nodes if they are not expanded.
-    /// Aborts if the node is detached from the root node.
+    /// Does nothing if `id` is `None`, the root or a node that isn't attached to the root.
     ///
     /// # Examples
     /// ```
     /// use bawa_core::tree::Tree;
-    /// use bawa_core::tree::NodeId;
     /// use bawa::ui::tree::TreeState;
     ///
     /// let mut tree = Tree::default();
@@ -45,7 +43,7 @@ impl TreeState {
     /// ```
     pub fn select<T>(&mut self, id: Option<NodeId>, tree: &Tree<T>) {
         if let Some(id) = id {
-            if tree.get(id).is_none() || tree.detached_from_root(id) {
+            if !tree.contains(id) || tree.detached_from_root(id) || tree.root() == Some(id) {
                 return;
             }
 
@@ -55,21 +53,28 @@ impl TreeState {
         self.select_unchecked(id);
     }
 
-    /// Sets the node with the given `id` as the selected item. Aborts if trying to select the root
-    /// node.
+    /// Sets the node with the given `id` as the selected item.
     ///
-    /// Sets to `None` if no node is selected. Doesn't ensure that the ancestor nodes are expanded.
+    /// Does nothing if `id` is `None`. Doesn't check that the node is in the tree, that it isn't
+    /// the root or that its ancestors are expanded.
     ///
     /// # Examples
     /// ```
+    /// use bawa_core::tree::Tree;
     /// use bawa::ui::tree::TreeState;
-    /// use bawa_core::tree::NodeId;
+    ///
+    /// let mut tree = Tree::default();
+    /// let r = tree.add_value("r");
+    /// let a = tree.add_value("a");
+    /// tree.append(r, a);
     ///
     /// let mut state = TreeState::default();
-    /// state.select_unchecked(Some(NodeId::new(1)));
+    /// state.select_unchecked(Some(a));
+    ///
+    /// assert_eq!(state.selected, Some(a));
     /// ```
     pub fn select_unchecked(&mut self, id: Option<NodeId>) {
-        if matches!(id, Some(id) if id != NodeId::root()) {
+        if id.is_some() {
             self.selected = id;
         }
     }
@@ -117,9 +122,9 @@ impl TreeState {
     /// assert_eq!(state.selected, Some(b));
     /// ```
     pub fn select_next<T>(&mut self, tree: &Tree<T>) {
-        if let Some(id) = self.selected {
+        if let Some((id, root)) = self.selected.zip(tree.root()) {
             self.selected = next_start(
-                &mut Traverse::new(NodeId::root(), tree)
+                &mut Traverse::new(root, tree)
                     .visible(|id| self.expanded.contains(&id))
                     .from(id)
                     .skip(1),
@@ -168,9 +173,9 @@ impl TreeState {
     /// assert_eq!(state.selected, Some(a));
     /// ```
     pub fn select_prev<T>(&mut self, tree: &Tree<T>) {
-        if let Some(id) = self.selected {
+        if let Some((id, root)) = self.selected.zip(tree.root()) {
             self.selected = next_start(
-                &mut Traverse::new(NodeId::root(), tree)
+                &mut Traverse::new(root, tree)
                     .visible(|id| self.expanded.contains(&id))
                     .to(id)
                     .rev()
@@ -206,7 +211,7 @@ impl TreeState {
     /// assert_eq!(state.selected, Some(a));
     /// ```
     pub fn select_first<T>(&mut self, tree: &Tree<T>) {
-        self.selected = tree.root().and_then(|node| node.first_child());
+        self.selected = tree.root().and_then(|root| tree[root].first_child());
     }
 
     /// Selects the last visible item of the tree.
@@ -236,7 +241,7 @@ impl TreeState {
     /// ```
     pub fn select_last<T>(&mut self, tree: &Tree<T>) {
         self.selected =
-            std::iter::successors(tree.root().and_then(|node| node.last_child()), |id| {
+            std::iter::successors(tree.root().and_then(|root| tree[root].last_child()), |id| {
                 self.expanded
                     .contains(id)
                     .then(|| tree.get(*id).and_then(|node| node.last_child()))

@@ -113,8 +113,7 @@ impl App {
         let items: Vec<_> = match self.mode.search_context() {
             Context::Normal => {
                 let entries = self.games.get_entries().unwrap();
-                entries
-                    .visible(NodeId::root(), |id| self.tree_state.expanded.contains(&id))
+                self.visible_entries()
                     .map(|id| Utf32String::from(entries[id].to_string()))
                     .collect()
             }
@@ -198,13 +197,10 @@ impl App {
 
     fn get_search_start_position(&mut self) -> Option<usize> {
         match self.mode.search_context() {
-            Context::Normal => self.tree_state.selected.and_then(|selected| {
-                self.games
-                    .get_entries()
-                    .unwrap()
-                    .visible(NodeId::root(), |id| self.tree_state.expanded.contains(&id))
-                    .position(|id| id == selected)
-            }),
+            Context::Normal => self
+                .tree_state
+                .selected
+                .and_then(|selected| self.visible_entries().position(|id| id == selected)),
             Context::ProfileSelection => self.games.get_profiles().state.selected(),
             Context::GameSelection => self.games.inner.state.selected(),
             Context::GameCreation => match &self.game_creation.step {
@@ -216,16 +212,22 @@ impl App {
         }
     }
 
+    /// Returns the entries shown in the tree, in order.
+    fn visible_entries(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let entries = self.games.get_entries().unwrap();
+
+        entries
+            .root()
+            .into_iter()
+            .flat_map(|root| entries.visible(root, |id| self.tree_state.expanded.contains(&id)))
+    }
+
     pub fn jump_to_match(&mut self, idx: Option<usize>) {
         if let Some(idx) = idx {
             match self.mode.search_context() {
                 Context::Normal => {
-                    let mut visible = self
-                        .games
-                        .get_entries()
-                        .unwrap()
-                        .visible(NodeId::root(), |id| self.tree_state.expanded.contains(&id));
-                    self.tree_state.select_unchecked(visible.nth(idx));
+                    let id = self.visible_entries().nth(idx);
+                    self.tree_state.select_unchecked(id);
                     self.auto_mark_save_file();
                 }
                 Context::ProfileSelection => self.games.get_profiles_mut().state.select(Some(idx)),

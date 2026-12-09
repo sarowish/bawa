@@ -386,14 +386,6 @@ impl App {
             .and_then(|id| self.games.get_entries().and_then(|entries| entries.get(id)))
     }
 
-    pub fn selected_entry_mut(&mut self) -> Option<&mut Node<Entry>> {
-        self.tree_state.selected.and_then(|id| {
-            self.games
-                .get_entries_mut()
-                .and_then(|entries| entries.get_mut(id))
-        })
-    }
-
     pub fn delete_selected_entry(&mut self) -> Result<()> {
         if !self.tree_state.marked.is_empty() {
             let entries = self.games.get_entries().unwrap();
@@ -442,7 +434,8 @@ impl App {
         (!top_level)
             .then_some(self.tree_state.selected.and_then(|id| entries.context(id)))
             .flatten()
-            .unwrap_or(NodeId::root())
+            .or(entries.root())
+            .expect("loaded entries have a root")
     }
 
     pub fn create_folder(&mut self, file_name: &str, top_level: bool) -> Result<()> {
@@ -551,7 +544,7 @@ impl App {
             if top_level {
                 if let Some(ancestor) = entries
                     .ancestors(id)
-                    .take_while(|id| *id != NodeId::root())
+                    .take_while(|id| Some(*id) != entries.root())
                     .last()
                 {
                     id = ancestor;
@@ -631,7 +624,7 @@ impl App {
             if let Some(id) = self.tree_state.selected.and_then(|id| {
                 entries
                     .ancestors(id)
-                    .filter(|id| *id != NodeId::root())
+                    .filter(|id| Some(*id) != entries.root())
                     .last()
             }) {
                 self.tree_state.selected = Some(id);
@@ -641,7 +634,11 @@ impl App {
 
     pub fn jump_to_parent(&mut self) {
         self.tree_state
-            .select_unchecked(self.selected_entry().and_then(Node::non_root_parent));
+            .select_unchecked(self.tree_state.selected.and_then(|id| {
+                self.games
+                    .get_entries()
+                    .and_then(|entries| entries.non_root_parent(id))
+            }));
     }
 
     pub fn on_left(&mut self) {
@@ -652,7 +649,7 @@ impl App {
         if let Some(id) = self.tree_state.selected.and_then(|id| {
             (self.tree_state.expanded.contains(&id))
                 .then_some(id)
-                .or(entries[id].non_root_parent())
+                .or(entries.non_root_parent(id))
         }) {
             self.tree_state.select_unchecked(Some(id));
             self.tree_state.expanded.remove(&id);
@@ -696,12 +693,14 @@ impl App {
 
     pub fn up_directory(&mut self) {
         if let Some(id) = self.tree_state.selected {
-            if let Some(entries) = self.games.get_entries() {
+            if let Some(entries) = self.games.get_entries()
+                && let Some(root) = entries.root()
+            {
                 self.tree_state.select_unchecked(
                     entries
                         .predecessors(id)
-                        .chain(entries.children(NodeId::root()).rev())
-                        .find(|id| entries[*id].is_folder() && *id != NodeId::root()),
+                        .chain(entries.children(root).rev())
+                        .find(|id| entries[*id].is_folder() && *id != root),
                 );
             }
         } else {
@@ -711,7 +710,9 @@ impl App {
 
     pub fn down_directory(&mut self) {
         if let Some(id) = self.tree_state.selected {
-            if let Some(entries) = self.games.get_entries() {
+            if let Some(entries) = self.games.get_entries()
+                && let Some(root) = entries.root()
+            {
                 self.tree_state.select_unchecked(
                     entries
                         .following_siblings(id)
@@ -720,8 +721,8 @@ impl App {
                                 .ancestors(id)
                                 .flat_map(|id| entries.following_siblings(id)),
                         )
-                        .chain(entries.children(NodeId::root()))
-                        .find(|id| entries[*id].is_folder() && *id != NodeId::root()),
+                        .chain(entries.children(root))
+                        .find(|id| entries[*id].is_folder() && *id != root),
                 );
             }
         } else {

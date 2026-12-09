@@ -101,10 +101,10 @@ impl EntryTree for Tree<Entry> {
         let path = self[id].path.clone();
 
         for id in self.descendants(id).collect::<Vec<NodeId>>() {
-            let node = &mut self[id];
-            let rel_path = node.path.strip_prefix(&path)?;
+            let entry = self.get_mut(id).expect("descendants are in the tree");
+            let rel_path = entry.path.strip_prefix(&path)?;
 
-            node.path = if rel_path.parent().is_some() {
+            entry.path = if rel_path.parent().is_some() {
                 new_path.join(rel_path)
             } else {
                 new_path.to_owned()

@@ -5,7 +5,7 @@ use crate::{
     watcher::HandleFileSystemEvent,
 };
 use anyhow::Result;
-use bawa_core::tree::{NodeId, Tree};
+use bawa_core::tree::Tree;
 use profile::Profile;
 use std::{
     fmt::Display,
@@ -144,7 +144,7 @@ impl Game {
                 return Ok(false);
             }
 
-            self.profiles.items[idx].entries.empty();
+            self.profiles.items[idx].entries.clear();
         }
 
         let profile = self.profiles.get_selected_mut().unwrap();
@@ -209,7 +209,9 @@ impl HandleFileSystemEvent for Game {
         new_path.clone_into(&mut profile.path);
 
         if matches!(self.active_profile, Some(active_idx) if active_idx == idx) {
-            profile.entries.update_paths(NodeId::root(), new_path)?;
+            if let Some(root) = profile.entries.root() {
+                profile.entries.update_paths(root, new_path)?;
+            }
             self.write_state()?;
         }
 
@@ -399,10 +401,8 @@ impl HandleFileSystemEvent for Games {
             for profile in &mut game.profiles.items {
                 profile.path = new_path.join(profile.name().as_ref());
                 // Only loaded profiles have entries to update.
-                if profile.entries.root().is_some() {
-                    profile
-                        .entries
-                        .update_paths(NodeId::root(), &profile.path)?;
+                if let Some(root) = profile.entries.root() {
+                    profile.entries.update_paths(root, &profile.path)?;
                 }
             }
 

@@ -13,7 +13,7 @@ pub struct Node<T> {
 
 impl<T> Node<T> {
     /// Creates a node with the given value, with its relations set to `None`.
-    pub fn new(value: T) -> Self {
+    pub(super) fn new(value: T) -> Self {
         Self {
             parent: None,
             previous_sibling: None,
@@ -140,10 +140,6 @@ impl<T> Node<T> {
 
     pub fn has_children(&self) -> bool {
         self.first_child.is_some()
-    }
-
-    pub fn non_root_parent(&self) -> Option<NodeId> {
-        self.parent.filter(|id| *id != NodeId::root())
     }
 }
 

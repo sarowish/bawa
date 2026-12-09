@@ -38,7 +38,11 @@ impl Serialize for Profile {
     where
         S: Serializer,
     {
-        let entries = (self.entries.children(NodeId::root()))
+        let root = self
+            .entries
+            .root()
+            .expect("only loaded profiles are written");
+        let entries = (self.entries.children(root))
             .map(|id| SerializeHelper::new(id, &self.entries))
             .collect::<Vec<SerializeHelper>>();
 
