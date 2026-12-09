@@ -20,33 +20,47 @@ impl Entry {
         }
     }
 
-    pub fn add_to_tree(
-        self,
-        entries: &[crate::game::state::Entry],
+    /// Reads the folder at `path` and everything in it into a tree with the
+    /// folder as its root. Each folder's entries come in the order `listed`
+    /// gives them, followed by the entries it doesn't list.
+    ///
+    /// Returns an error, and no tree, if a folder can't be read.
+    pub fn read_tree(path: &Path, listed: &[crate::game::state::Entry]) -> Result<Tree<Entry>> {
+        let mut tree = Tree::default();
+        let root = tree.insert_root(Entry::new(path));
+        Self::read_children(&mut tree, root, listed)?;
+
+        Ok(tree)
+    }
+
+    /// Reads the children of the folder `parent` into `tree`, then theirs.
+    fn read_children(
         tree: &mut Tree<Entry>,
-    ) -> Result<NodeId> {
-        let path = self.path.clone();
-        let id = tree.add_value(self);
+        parent: NodeId,
+        listed: &[crate::game::state::Entry],
+    ) -> Result<()> {
+        let path = tree[parent].path.clone();
 
-        if path.is_dir() {
-            let from_entries = entries.iter().filter_map(|entry| {
-                let path = path.join(&entry.name);
-                path.exists().then_some((path, entry.entries.as_deref()))
-            });
+        let from_listed = listed.iter().filter_map(|entry| {
+            let path = path.join(&entry.name);
+            path.exists().then_some((path, entry.entries.as_deref()))
+        });
 
-            let from_read_dir = path.read_dir()?.flatten().filter_map(|dir_entry| {
-                let name = dir_entry.file_name();
-                (name != ".state" && entries.iter().all(|entry| *entry.name != name))
-                    .then_some((dir_entry.path(), None))
-            });
+        let from_read_dir = path.read_dir()?.flatten().filter_map(|dir_entry| {
+            let name = dir_entry.file_name();
+            (name != ".state" && listed.iter().all(|entry| *entry.name != name))
+                .then_some((dir_entry.path(), None))
+        });
 
-            for (path, entries) in from_entries.chain(from_read_dir) {
-                let child_id = Entry::new(&path).add_to_tree(entries.unwrap_or_default(), tree)?;
-                tree.append(id, child_id);
+        for (path, listed) in from_listed.chain(from_read_dir) {
+            let id = tree.append_value(parent, Entry::new(&path));
+
+            if tree[id].is_folder() {
+                Self::read_children(tree, id, listed.unwrap_or_default())?;
             }
         }
 
-        Ok(id)
+        Ok(())
     }
 
     pub fn delete(&self) -> Result<()> {

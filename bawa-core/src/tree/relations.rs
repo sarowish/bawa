@@ -1,18 +1,23 @@
 use super::{Tree, id::NodeId};
 
 impl<T> Tree<T> {
-    pub(super) fn on_insert(
+    /// Links a node that has no parent or siblings into the tree, between
+    /// `prev_sibling` and `next_sibling` under `parent`.
+    pub(super) fn attach(
         &mut self,
-        new: NodeId,
+        node: NodeId,
         parent: Option<NodeId>,
         prev_sibling: Option<NodeId>,
         next_sibling: Option<NodeId>,
     ) {
-        self.node_mut(new).parent = parent;
-        self.update_neighbours(parent, prev_sibling, Some(new));
-        self.update_neighbours(parent, Some(new), next_sibling);
+        self.node_mut(node).parent = parent;
+        self.update_neighbours(parent, prev_sibling, Some(node));
+        self.update_neighbours(parent, Some(node), next_sibling);
     }
 
+    /// Links `prev` and `next` to each other as adjacent children of
+    /// `parent`. A missing `prev` makes `next` the first child, and a missing
+    /// `next` makes `prev` the last child.
     pub(super) fn update_neighbours(
         &mut self,
         parent: Option<NodeId>,

@@ -33,10 +33,10 @@ impl<T> Tree<T> {
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let id = tree.add_value(2);
+    /// let id = tree.insert_root(2);
     ///
     /// let mut other_tree = Tree::default();
-    /// let other_id = other_tree.add_value(2);
+    /// let other_id = other_tree.insert_root(2);
     ///
     /// assert!(tree.get(id).is_some());
     /// assert!(tree.get(other_id).is_none());
@@ -53,7 +53,7 @@ impl<T> Tree<T> {
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let id = tree.add_value(2);
+    /// let id = tree.insert_root(2);
     ///
     /// if let Some(value) = tree.get_mut(id) {
     ///     *value = 3;
@@ -96,12 +96,12 @@ impl<T> Tree<T> {
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
+    /// let r = tree.insert_root("r");
     ///
     /// tree.clear();
     /// assert!(tree.is_empty());
     ///
-    /// let new_r = tree.add_value("r");
+    /// let new_r = tree.insert_root("r");
     /// assert!(!tree.contains(r));
     /// assert_eq!(tree.root(), Some(new_r));
     /// ```
@@ -110,25 +110,109 @@ impl<T> Tree<T> {
         self.root = None;
     }
 
-    /// Creates a node with the given value and adds it to the tree. Returns the [`NodeId`] assigned
-    /// to it. The first node added to an empty tree becomes its root.
+    /// Creates the root node with the given value and returns its id.
+    ///
+    /// # Panics
+    ///
+    /// If the tree already has a root.
     ///
     /// # Examples
     ///
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value(1);
-    /// let a = tree.add_value(2);
+    /// let r = tree.insert_root("r");
     ///
-    /// assert_eq!(*tree[a], 2);
     /// assert_eq!(tree.root(), Some(r));
+    /// assert_eq!(*tree[r], "r");
     /// ```
-    pub fn add_value(&mut self, value: T) -> NodeId {
+    pub fn insert_root(&mut self, value: T) -> NodeId {
+        assert!(self.root.is_none(), "the tree already has a root");
+
         let id = NodeId::new();
         self.nodes.insert(id, Node::new(value));
-        self.root.get_or_insert(id);
+        self.root = Some(id);
         id
+    }
+
+    /// Creates a node with the given value as `parent`'s last child and
+    /// returns its id.
+    ///
+    /// # Panics
+    ///
+    /// If the tree has no node with the id `parent`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use bawa_core::tree::Tree;
+    /// let mut tree = Tree::default();
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_b = tree.append_value(a, "b");
+    ///
+    /// assert_eq!(tree[r].last_child(), Some(a));
+    /// assert_eq!(tree[a_b].parent(), Some(a));
+    /// ```
+    pub fn append_value(&mut self, parent: NodeId, value: T) -> NodeId {
+        let last_child = self[parent].last_child;
+
+        let id = NodeId::new();
+        self.nodes.insert(id, Node::new(value));
+        self.attach(id, Some(parent), last_child, None);
+        id
+    }
+
+    /// Removes the node with the given id and its descendants, and returns
+    /// them as a tree of their own with the node as its root. Returns `None`
+    /// if there is no such node.
+    ///
+    /// The removed nodes keep their ids, so the ids find them in the returned
+    /// tree and no longer find anything in this one. Removing the root leaves
+    /// this tree empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use bawa_core::tree::Tree;
+    /// let mut tree = Tree::default();
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let b = tree.append_value(r, "b");
+    ///
+    /// let removed = tree.remove(a).unwrap();
+    ///
+    /// assert!(!tree.contains(a));
+    /// assert!(!tree.contains(a_c));
+    /// assert_eq!(tree.children(r).collect::<Vec<_>>(), [b]);
+    ///
+    /// assert_eq!(removed.root(), Some(a));
+    /// assert_eq!(removed.children(a).collect::<Vec<_>>(), [a_c]);
+    ///
+    /// assert!(tree.remove(a).is_none());
+    /// ```
+    pub fn remove(&mut self, id: NodeId) -> Option<Self> {
+        if !self.contains(id) {
+            return None;
+        }
+
+        self.detach(id);
+
+        let ids = self.descendants(id).collect::<Vec<_>>();
+        let nodes = ids
+            .into_iter()
+            .map(|id| (id, self.nodes.remove(&id).expect(NO_SUCH_NODE)))
+            .collect();
+
+        if self.root == Some(id) {
+            self.root = None;
+        }
+
+        Some(Self {
+            nodes,
+            root: Some(id),
+        })
     }
 
     /// Returns the id of the node's parent, unless the parent is the root or
@@ -139,133 +223,157 @@ impl<T> Tree<T> {
             .filter(|parent| Some(*parent) != self.root)
     }
 
-    /// Sets [new](NodeId) as [parent](NodeId)'s last child.
+    /// Moves `node`, with its descendants, to be `parent`'s last child.
+    ///
+    /// # Panics
+    ///
+    /// If either id isn't in the tree. In debug builds, also if `parent` is
+    /// `node` or one of its descendants, which includes moving the root.
     ///
     /// # Examples
+    ///
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// tree.append(r, a);
-    /// tree.append(r, b);
-    /// let mut iter = tree.children(r);
-    /// assert_eq!(iter.next(), Some(a));
-    /// assert_eq!(iter.next(), Some(b));
-    /// assert_eq!(iter.next(), None);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
+    ///
+    /// tree.append(a, b);
+    ///
+    /// assert_eq!(tree.children(r).collect::<Vec<_>>(), [a]);
+    /// assert_eq!(tree.children(a).collect::<Vec<_>>(), [b]);
     /// ```
-    pub fn append(&mut self, parent: NodeId, new: NodeId) {
-        self.on_insert(new, Some(parent), self[parent].last_child, None);
+    pub fn append(&mut self, parent: NodeId, node: NodeId) {
+        self.check_move(node, parent);
+        self.detach(node);
+
+        // Read after detaching: `node` may have been the last child.
+        let last_child = self[parent].last_child;
+        self.attach(node, Some(parent), last_child, None);
     }
 
-    /// Sets [new](NodeId) as [parent](NodeId)'s first child.
+    /// Moves `node`, with its descendants, to be `parent`'s first child.
+    ///
+    /// # Panics
+    ///
+    /// If either id isn't in the tree. In debug builds, also if `parent` is
+    /// `node` or one of its descendants, which includes moving the root.
     ///
     /// # Examples
     ///
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    ///
-    /// tree.prepend(r, a);
     /// tree.prepend(r, b);
     ///
-    /// let mut iter = tree.children(r);
-    ///
-    /// assert_eq!(iter.next(), Some(b));
-    /// assert_eq!(iter.next(), Some(a));
-    ///
-    /// assert_eq!(iter.next(), None);
+    /// assert_eq!(tree.children(r).collect::<Vec<_>>(), [b, a]);
     /// ```
-    pub fn prepend(&mut self, parent: NodeId, new: NodeId) {
-        self.on_insert(new, Some(parent), None, self[parent].first_child);
+    pub fn prepend(&mut self, parent: NodeId, node: NodeId) {
+        self.check_move(node, parent);
+        self.detach(node);
+
+        // Read after detaching: `node` may have been the first child.
+        let first_child = self[parent].first_child;
+        self.attach(node, Some(parent), None, first_child);
     }
 
-    /// Inserts [new](NodeId) after [sibling](NodeId).
+    /// Moves `node`, with its descendants, to right after `sibling`.
+    ///
+    /// # Panics
+    ///
+    /// If either id isn't in the tree. In debug builds, also if `sibling` is
+    /// the root, or `node` or one of its descendants.
     ///
     /// # Examples
     ///
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let c = tree.add_value("c");
-    /// tree.append(r, a);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
+    /// let c = tree.append_value(r, "c");
+    ///
     /// tree.insert_after(a, c);
     ///
-    /// let mut iter = tree.children(r);
-    /// assert_eq!(iter.next(), Some(a));
-    /// assert_eq!(iter.next(), Some(c));
-    /// assert_eq!(iter.next(), Some(b));
-    /// assert_eq!(iter.next(), None);
+    /// assert_eq!(tree.children(r).collect::<Vec<_>>(), [a, c, b]);
     /// ```
-    pub fn insert_after(&mut self, sibling: NodeId, new: NodeId) {
+    pub fn insert_after(&mut self, sibling: NodeId, node: NodeId) {
+        self.check_move(node, sibling);
+        debug_assert!(Some(sibling) != self.root, "{ROOT_SIBLING}");
+        self.detach(node);
+
+        // Read after detaching: `node` may have been the next sibling.
         let (parent, next) = {
             let sibling = &self[sibling];
             (sibling.parent, sibling.next_sibling)
         };
 
-        self.on_insert(new, parent, Some(sibling), next);
+        self.attach(node, parent, Some(sibling), next);
     }
 
-    /// Inserts [new](NodeId) before [sibling](NodeId).
+    /// Moves `node`, with its descendants, to right before `sibling`.
+    ///
+    /// # Panics
+    ///
+    /// If either id isn't in the tree. In debug builds, also if `sibling` is
+    /// the root, or `node` or one of its descendants.
     ///
     /// # Examples
     ///
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let c = tree.add_value("c");
-    /// tree.append(r, a);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
+    /// let c = tree.append_value(r, "c");
+    ///
     /// tree.insert_before(a, c);
     ///
-    /// let mut iter = tree.children(r);
-    /// assert_eq!(iter.next(), Some(c));
-    /// assert_eq!(iter.next(), Some(a));
-    /// assert_eq!(iter.next(), Some(b));
-    /// assert_eq!(iter.next(), None);
+    /// assert_eq!(tree.children(r).collect::<Vec<_>>(), [c, a, b]);
     /// ```
-    pub fn insert_before(&mut self, sibling: NodeId, new: NodeId) {
+    pub fn insert_before(&mut self, sibling: NodeId, node: NodeId) {
+        self.check_move(node, sibling);
+        debug_assert!(Some(sibling) != self.root, "{ROOT_SIBLING}");
+        self.detach(node);
+
+        // Read after detaching: `node` may have been the previous sibling.
         let (parent, prev) = {
             let sibling = &self[sibling];
             (sibling.parent, sibling.previous_sibling)
         };
 
-        self.on_insert(new, parent, prev, Some(sibling));
+        self.attach(node, parent, prev, Some(sibling));
     }
 
-    /// Detaches a node from its parent and siblings.
+    /// Checks that `node` can be moved into or next to `target` before
+    /// anything is changed, so a failed move leaves the tree as it was.
     ///
-    /// # Examples
+    /// The check for cycles walks `node`'s subtree, so it only runs in debug
+    /// builds.
+    fn check_move(&self, node: NodeId, target: NodeId) {
+        assert!(
+            self.contains(node) && self.contains(target),
+            "{NO_SUCH_NODE}"
+        );
+        debug_assert!(
+            !self.descendants(node).any(|id| id == target),
+            "can't move a node into or next to itself or its descendants"
+        );
+    }
+
+    /// Unlinks the node from its parent and siblings. Its descendants stay
+    /// linked to it.
     ///
-    /// ```
-    /// # use bawa_core::tree::Tree;
-    /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let c = tree.add_value("c");
-    /// tree.append(r, a);
-    /// tree.append(r, b);
-    /// tree.append(r, c);
-    /// tree.detach(b);
-    ///
-    /// assert!(tree[b].parent().is_none());
-    /// assert!(tree[b].next_sibling().is_none());
-    /// assert!(tree[b].previous_sibling().is_none());
-    /// ```
-    pub fn detach(&mut self, id: NodeId) {
+    /// The node stays in the map but can't be reached from the root, so
+    /// every caller attaches it again or takes it out of the map.
+    fn detach(&mut self, id: NodeId) {
         let node = self.node_mut(id);
         let parent = node.parent.take();
         let prev = node.previous_sibling.take();
@@ -274,62 +382,7 @@ impl<T> Tree<T> {
         self.update_neighbours(parent, prev, next);
     }
 
-    /// Detaches [entry](NodeId) and reattaches it relative to
-    /// [relative](NodeId) using the `f` method.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use bawa_core::tree::Tree;
-    /// let mut tree = Tree::default();
-    ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(r, b);
-    ///
-    /// tree.move_entry(Tree::prepend, b, a);
-    ///
-    /// assert!(tree[b].previous_sibling().is_none());
-    /// assert_eq!(tree[b].first_child(), Some(a));
-    ///
-    /// ```
-    pub fn move_entry(
-        &mut self,
-        f: fn(&mut Self, NodeId, NodeId),
-        relative: NodeId,
-        entry: NodeId,
-    ) {
-        self.detach(entry);
-        f(self, relative, entry);
-    }
-
-    /// Returns `true` if the node is not connected to the root node.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use bawa_core::tree::Tree;
-    /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// tree.append(r, a);
-    ///
-    /// assert!(!tree.detached_from_root(a));
-    /// assert!(tree.detached_from_root(b));
-    /// ```
-    pub fn detached_from_root(&self, id: NodeId) -> bool {
-        Ancestors::new(id, self)
-            .last()
-            .is_some_and(|id| Some(id) != self.root)
-    }
-
-    /// Returns an iterator over the ids of the nodes attached to the root, starting with the root
+    /// Returns an iterator over the ids of the tree's nodes, starting with the root
     /// and going depth-first.
     ///
     /// # Examples
@@ -337,21 +390,14 @@ impl<T> Tree<T> {
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    /// let a_e = tree.add_value("e");
-    /// let b_f = tree.add_value("f");
-    /// let a_d_g = tree.add_value("g");
-    /// tree.append(r, a);
-    /// tree.append(a, a_d);
-    /// tree.append(a_d, a_d_g);
-    /// tree.append(a, a_e);
-    /// tree.append(r, b);
-    /// tree.append(b, b_f);
-    /// tree.append(r, c);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_d = tree.append_value(a, "d");
+    /// let a_d_g = tree.append_value(a_d, "g");
+    /// let a_e = tree.append_value(a, "e");
+    /// let b = tree.append_value(r, "b");
+    /// let b_f = tree.append_value(b, "f");
+    /// let c = tree.append_value(r, "c");
     ///
     /// let mut iter = tree.iter_ids();
     /// assert_eq!(iter.next(), Some(r));
@@ -383,17 +429,12 @@ impl<T> Tree<T> {
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let c = tree.add_value("c");
-    /// let b_d = tree.add_value("d");
-    /// let b_e = tree.add_value("e");
-    /// tree.append(r, a);
-    /// tree.append(r, b);
-    /// tree.append(b, b_d);
-    /// tree.append(b, b_e);
-    /// tree.append(r, c);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
+    /// let b_d = tree.append_value(b, "d");
+    /// let b_e = tree.append_value(b, "e");
+    /// let c = tree.append_value(r, "c");
     ///
     /// let mut iter = tree.children(r);
     /// assert_eq!(iter.next(), Some(a));
@@ -417,15 +458,11 @@ impl<T> Tree<T> {
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(a, a_d);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let a_d = tree.append_value(a, "d");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut iter = tree.ancestors(a_d);
     /// assert_eq!(iter.next(), Some(a));
@@ -443,15 +480,11 @@ impl<T> Tree<T> {
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(a, a_d);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let a_d = tree.append_value(a, "d");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut iter = tree.predecessors(a_d);
     /// assert_eq!(iter.next(), Some(a_c));
@@ -470,17 +503,12 @@ impl<T> Tree<T> {
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    /// let a_e = tree.add_value("e");
-    /// tree.append(r, a);
-    /// tree.append(a, a_d);
-    /// tree.append(a, a_e);
-    /// tree.append(r, b);
-    /// tree.append(r, c);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_d = tree.append_value(a, "d");
+    /// let a_e = tree.append_value(a, "e");
+    /// let b = tree.append_value(r, "b");
+    /// let c = tree.append_value(r, "c");
     ///
     /// let mut iter = tree.following_siblings(a);
     /// assert_eq!(iter.next(), Some(b));
@@ -498,17 +526,12 @@ impl<T> Tree<T> {
     /// ```
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    /// let a_e = tree.add_value("e");
-    /// tree.append(r, a);
-    /// tree.append(a, a_d);
-    /// tree.append(a, a_e);
-    /// tree.append(r, b);
-    /// tree.append(r, c);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_d = tree.append_value(a, "d");
+    /// let a_e = tree.append_value(a, "e");
+    /// let b = tree.append_value(r, "b");
+    /// let c = tree.append_value(r, "c");
     ///
     /// let mut iter = tree.preceding_siblings(a);
     /// assert_eq!(iter.next(), None);
@@ -530,16 +553,11 @@ impl<T> Tree<T> {
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(a, a_d);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let a_d = tree.append_value(a, "d");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut iter = tree.descendants(a);
     ///
@@ -563,16 +581,11 @@ impl<T> Tree<T> {
     /// # use bawa_core::tree::Tree;
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(a, a_d);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let a_d = tree.append_value(a, "d");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut iter = tree.visible(r, |_| false);
     ///
@@ -606,6 +619,7 @@ impl<T> Default for Tree<T> {
 }
 
 const NO_SUCH_NODE: &str = "the tree has no node with this id: it was removed or is another tree's";
+const ROOT_SIBLING: &str = "the root can't have siblings";
 
 impl<T> Index<NodeId> for Tree<T> {
     type Output = Node<T>;
@@ -620,52 +634,137 @@ impl<T> Index<NodeId> for Tree<T> {
 
 #[cfg(test)]
 mod tests {
-    use crate::tree::Tree;
+    use crate::tree::{NodeId, Tree};
+
+    /// Returns a tree whose root has the children `a`, `b` and `c`, and the
+    /// ids of the root and its children.
+    fn root_with_three_children() -> (Tree<&'static str>, [NodeId; 4]) {
+        let mut tree = Tree::default();
+
+        let r = tree.insert_root("r");
+        let a = tree.append_value(r, "a");
+        let b = tree.append_value(r, "b");
+        let c = tree.append_value(r, "c");
+
+        (tree, [r, a, b, c])
+    }
+
+    /// Asserts that `parent`'s children are `expected`, iterating from both
+    /// ends. Stops early on a sibling cycle, so a broken link fails instead
+    /// of hanging.
+    fn assert_children<T>(tree: &Tree<T>, parent: NodeId, expected: &[NodeId]) {
+        let limit = expected.len() + 1;
+
+        let forward = tree.children(parent).take(limit).collect::<Vec<_>>();
+        assert_eq!(forward, expected, "front to back");
+
+        let mut backward = tree.children(parent).rev().take(limit).collect::<Vec<_>>();
+        backward.reverse();
+        assert_eq!(backward, expected, "back to front");
+    }
 
     #[test]
     #[should_panic(expected = "the tree has no node with this id")]
     fn indexing_with_another_trees_id_panics() {
         let mut tree = Tree::default();
-        tree.add_value("r");
+        tree.insert_root("r");
 
         let mut other_tree = Tree::default();
-        let other_r = other_tree.add_value("r");
+        let other_r = other_tree.insert_root("r");
 
         let _ = &tree[other_r];
     }
 
     #[test]
-    fn swap_nodes() {
+    #[should_panic(expected = "the tree already has a root")]
+    fn inserting_a_second_root_panics() {
         let mut tree = Tree::default();
+        tree.insert_root("r");
+        tree.insert_root("s");
+    }
 
-        let r = tree.add_value("r");
-        let a = tree.add_value("a");
-        let b = tree.add_value("b");
-        let c = tree.add_value("c");
+    #[test]
+    fn reordering_siblings_keeps_both_directions_in_sync() {
+        let (mut tree, [r, a, b, c]) = root_with_three_children();
 
-        tree.append(r, a);
-        tree.append(r, b);
+        // Moving a node to where it already is.
         tree.append(r, c);
+        assert_children(&tree, r, &[a, b, c]);
+        tree.prepend(r, a);
+        assert_children(&tree, r, &[a, b, c]);
+        tree.insert_after(a, b);
+        assert_children(&tree, r, &[a, b, c]);
+        tree.insert_before(c, b);
+        assert_children(&tree, r, &[a, b, c]);
 
-        tree.move_entry(Tree::insert_after, c, a);
+        tree.insert_after(c, a);
+        assert_children(&tree, r, &[b, c, a]);
+        tree.insert_before(b, a);
+        assert_children(&tree, r, &[a, b, c]);
+        tree.append(r, a);
+        assert_children(&tree, r, &[b, c, a]);
+        tree.prepend(r, a);
+        assert_children(&tree, r, &[a, b, c]);
+    }
 
-        let mut iter = tree.children(r);
+    #[test]
+    fn removing_children_keeps_both_directions_in_sync() {
+        let (mut tree, [r, a, b, c]) = root_with_three_children();
 
-        assert_eq!(iter.next(), Some(b));
-        assert_eq!(iter.next(), Some(c));
-        assert_eq!(iter.next(), Some(a));
+        tree.remove(a);
+        assert_children(&tree, r, &[b, c]);
+        tree.remove(c);
+        assert_children(&tree, r, &[b]);
+        tree.remove(b);
+        assert_children(&tree, r, &[]);
+        assert!(!tree[r].has_children());
+    }
 
-        assert_eq!(iter.next(), None);
+    #[test]
+    fn removing_the_root_empties_the_tree() {
+        let (mut tree, [r, a, ..]) = root_with_three_children();
+
+        let removed = tree.remove(r).unwrap();
+
+        assert!(tree.is_empty());
+        assert_eq!(tree.root(), None);
+        assert!(removed.contains(a));
+
+        let new_r = tree.insert_root("r");
+        assert_eq!(tree.root(), Some(new_r));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "can't move a node into or next to itself")]
+    fn moving_a_node_next_to_itself_panics() {
+        let (mut tree, [_, a, ..]) = root_with_three_children();
+        tree.insert_after(a, a);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "can't move a node into or next to itself or its descendants")]
+    fn moving_a_node_into_its_descendant_panics() {
+        let (mut tree, [_, a, ..]) = root_with_three_children();
+        let a_d = tree.append_value(a, "d");
+        tree.append(a_d, a);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the root can't have siblings")]
+    fn moving_a_node_next_to_the_root_panics() {
+        let (mut tree, [r, a, ..]) = root_with_three_children();
+        tree.insert_after(r, a);
     }
 
     #[test]
     fn only_child_has_no_siblings_from_either_end() {
         let mut tree = Tree::default();
 
-        let r = tree.add_value("r");
-        let a = tree.add_value("a");
-
-        tree.append(r, a);
+        let r = tree.insert_root("r");
+        let a = tree.append_value(r, "a");
 
         assert_eq!(tree.following_siblings(a).next_back(), None);
         assert_eq!(tree.preceding_siblings(a).next_back(), None);
@@ -673,16 +772,7 @@ mod tests {
 
     #[test]
     fn children_are_yielded_once_when_iterating_from_both_ends() {
-        let mut tree = Tree::default();
-
-        let r = tree.add_value("r");
-        let a = tree.add_value("a");
-        let b = tree.add_value("b");
-        let c = tree.add_value("c");
-
-        tree.append(r, a);
-        tree.append(r, b);
-        tree.append(r, c);
+        let (tree, [r, a, b, c]) = root_with_three_children();
 
         let mut iter = tree.children(r);
 

@@ -31,16 +31,17 @@ impl Profile {
             return Ok(());
         }
 
-        let state_file = self.abs_path_to(".state");
-        let root = Entry::new(&self.path);
-        if let Some(state) = fs::read(state_file)
+        let state = fs::read(self.abs_path_to(".state"))
             .ok()
-            .and_then(|s| bincode::deserialize::<state::ProfileState>(&s).ok())
-        {
-            root.add_to_tree(&state.entries, &mut self.entries)?;
+            .and_then(|s| bincode::deserialize::<state::ProfileState>(&s).ok());
+        let listed = state.as_ref().map_or(&[][..], |state| &state.entries);
+
+        // Replaced only once the whole profile is read, so a failed read
+        // leaves it unloaded and the next call reads it again.
+        self.entries = Entry::read_tree(&self.path, listed)?;
+
+        if let Some(state) = state {
             self.active_save_file = state.active_save_file.map(|rel| self.abs_path_to(rel));
-        } else {
-            root.add_to_tree(&[], &mut self.entries)?;
         }
 
         Ok(())

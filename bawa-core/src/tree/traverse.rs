@@ -184,18 +184,12 @@ impl Edge {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    /// let a_d_e = tree.add_value("e");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(a, a_d);
-    /// tree.append(a_d, a_d_e);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let a_d = tree.append_value(a, "d");
+    /// let a_d_e = tree.append_value(a_d, "e");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut edges = successors(Some(Edge::Start(r)), |edge| edge.next(&tree));
     ///
@@ -230,18 +224,12 @@ impl Edge {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    /// let a_d_e = tree.add_value("e");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(a, a_d);
-    /// tree.append(a_d, a_d_e);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let a_d = tree.append_value(a, "d");
+    /// let a_d_e = tree.append_value(a_d, "e");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut edges = successors(Some(Edge::Start(r)), |edge| {
     ///     edge.next_visible(&tree, |id| id == r)
@@ -285,18 +273,12 @@ impl Edge {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    /// let a_d_e = tree.add_value("e");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(a, a_d);
-    /// tree.append(a_d, a_d_e);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let a_d = tree.append_value(a, "d");
+    /// let a_d_e = tree.append_value(a_d, "e");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut edges = successors(Some(Edge::End(r)), |edge| edge.prev(&tree));
     ///
@@ -331,18 +313,12 @@ impl Edge {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    /// let a_d = tree.add_value("d");
-    /// let a_d_e = tree.add_value("e");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(a, a_d);
-    /// tree.append(a_d, a_d_e);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let a_d = tree.append_value(a, "d");
+    /// let a_d_e = tree.append_value(a_d, "e");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut edges = successors(Some(Edge::End(r)), |edge| {
     ///     edge.prev_visible(&tree, |id| id == r)

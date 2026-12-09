@@ -96,13 +96,10 @@ mod tests {
         fs::write(&a_b_x, "").unwrap();
 
         let mut entries = bawa_core::tree::Tree::default();
-        let root_id = entries.add_value(Entry::new(dir.path()));
-        let a_id = entries.add_value(Entry::new(&a));
-        let a_b_id = entries.add_value(Entry::new(&a_b));
-        let a_b_x_id = entries.add_value(Entry::new(&a_b_x));
-        entries.append(root_id, a_id);
-        entries.append(a_id, a_b_id);
-        entries.append(a_b_id, a_b_x_id);
+        let root_id = entries.insert_root(Entry::new(dir.path()));
+        let a_id = entries.append_value(root_id, Entry::new(&a));
+        let a_b_id = entries.append_value(a_id, Entry::new(&a_b));
+        entries.append_value(a_b_id, Entry::new(&a_b_x));
 
         let widget = Tree::from_entries(&entries, |id| id == a_id);
         let b_row = widget.items.iter().find(|item| item.id == a_b_id).unwrap();

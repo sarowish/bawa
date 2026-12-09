@@ -536,7 +536,7 @@ impl App {
                 // Moving the anchor next to itself would leave it where it is.
                 if id != anchor {
                     moved_in = true;
-                    entries.move_entry(method, anchor, id);
+                    method(entries, anchor, id);
                 }
             } else if utils::check_for_dup(&new_path).is_err()
                 || std::fs::rename(&entry.path, new_path).is_err()
@@ -574,9 +574,9 @@ impl App {
         let entries = &mut profile.entries;
 
         if let Some(swap_with) = entries[id].previous_sibling() {
-            entries.move_entry(Tree::insert_before, swap_with, id);
+            entries.insert_before(swap_with, id);
         } else if let Some(swap_with) = entries.following_siblings(id).next_back() {
-            entries.move_entry(Tree::insert_after, swap_with, id);
+            entries.insert_after(swap_with, id);
         } else {
             return;
         }
@@ -593,9 +593,9 @@ impl App {
         let entries = &mut profile.entries;
 
         if let Some(swap_with) = entries[id].next_sibling() {
-            entries.move_entry(Tree::insert_after, swap_with, id);
+            entries.insert_after(swap_with, id);
         } else if let Some(swap_with) = entries.preceding_siblings(id).next_back() {
-            entries.move_entry(Tree::insert_before, swap_with, id);
+            entries.insert_before(swap_with, id);
         } else {
             return;
         }
@@ -786,7 +786,7 @@ impl App {
 
         let save_files = entries
             .iter_ids()
-            .filter(|id| !entries.detached_from_root(*id) && entries[*id].is_file())
+            .filter(|id| entries[*id].is_file())
             .collect::<Vec<NodeId>>();
 
         let id = fastrand::choice(save_files).ok_or(SaveFileError::NoSaveFiles)?;
@@ -916,7 +916,7 @@ impl HandleMove {
     }
 
     fn execute(&mut self, entries: &mut Tree<Entry>, id: NodeId) {
-        entries.move_entry(self.method, self.relative, id);
+        (self.method)(entries, self.relative, id);
         self.count = self.count.saturating_sub(1);
     }
 }
@@ -928,13 +928,12 @@ impl HandleFileSystemEvent for App {
         };
 
         if let Some(parent_id) = path.parent().and_then(|path| entries.find_by_path(path)) {
-            let new = entries.add_value(Entry::new(path));
-            entries.append(parent_id, new);
+            let new = entries.append_value(parent_id, Entry::new(path));
 
             if self
                 .tree_state
                 .selected
-                .filter(|id| !entries.detached_from_root(*id))
+                .filter(|id| entries.contains(*id))
                 .is_none()
             {
                 self.tree_state.select_unchecked(Some(new));
@@ -963,9 +962,7 @@ impl HandleFileSystemEvent for App {
             .filter(|parent| Some(*parent) != path.parent())
             .and_then(|path| profile.entries.find_by_path(path))
         {
-            profile
-                .entries
-                .move_entry(Tree::append, new_parent, entry_id);
+            profile.entries.append(new_parent, entry_id);
         }
 
         profile.entries.update_paths(entry_id, new_path)?;
@@ -989,11 +986,7 @@ impl HandleFileSystemEvent for App {
         }
 
         if let Some(entry_id) = profile.entries.find_by_path(path) {
-            if matches!(self.tree_state.selected, Some(id) if id == entry_id) {
-                self.tree_state.select_prev(&profile.entries);
-            }
-            self.tree_state.unmark(entry_id);
-            profile.entries.detach(entry_id);
+            self.tree_state.remove(&mut profile.entries, entry_id);
         }
 
         Ok(())

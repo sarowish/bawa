@@ -1,8 +1,8 @@
 use bawa_core::tree::{
     NodeId, Tree,
-    traverse::{Traverse, next_start},
+    traverse::{Edge, Traverse, next_start},
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, iter::successors};
 
 #[derive(Default)]
 pub struct TreeState {
@@ -17,7 +17,7 @@ pub struct TreeState {
 impl TreeState {
     /// Sets the node with the given `id` as the selected item and expands its ancestors.
     ///
-    /// Does nothing if `id` is `None`, the root or a node that isn't attached to the root.
+    /// Does nothing if `id` is `None`, the root or a node that isn't in the tree.
     ///
     /// # Examples
     /// ```
@@ -26,12 +26,9 @@ impl TreeState {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let a_b = tree.add_value("b");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(a, a_b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_b = tree.append_value(a, "b");
     ///
     /// let mut state = TreeState::default();
     ///
@@ -43,7 +40,7 @@ impl TreeState {
     /// ```
     pub fn select<T>(&mut self, id: Option<NodeId>, tree: &Tree<T>) {
         if let Some(id) = id {
-            if !tree.contains(id) || tree.detached_from_root(id) || tree.root() == Some(id) {
+            if !tree.contains(id) || tree.root() == Some(id) {
                 return;
             }
 
@@ -64,9 +61,8 @@ impl TreeState {
     /// use bawa::ui::tree::TreeState;
     ///
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// tree.append(r, a);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
     ///
     /// let mut state = TreeState::default();
     /// state.select_unchecked(Some(a));
@@ -87,6 +83,54 @@ impl TreeState {
         self.marked.remove(&id)
     }
 
+    /// Removes the node with the given id and its descendants from `tree`,
+    /// and forgets their ids: none of them stays selected, marked, expanded
+    /// or active. Returns the removed nodes as a tree of their own, or `None`
+    /// if `tree` has no such node.
+    ///
+    /// If the selected item is removed, the visible item before the removed
+    /// node is selected instead, or if there's none, the first visible item
+    /// after its descendants.
+    pub fn remove<T>(&mut self, tree: &mut Tree<T>, id: NodeId) -> Option<Tree<T>> {
+        if !tree.contains(id) {
+            return None;
+        }
+
+        if self
+            .selected
+            .is_some_and(|selected| tree.descendants(id).any(|node| node == selected))
+        {
+            self.selected = self.nearest_outside(tree, id);
+        }
+
+        let removed = tree.remove(id)?;
+
+        self.marked.retain(|id| !removed.contains(*id));
+        self.expanded.retain(|id| !removed.contains(*id));
+        self.active = self.active.filter(|id| !removed.contains(*id));
+
+        Some(removed)
+    }
+
+    /// Returns the visible item before the node with the given id, or if
+    /// there's none, the first visible item after its descendants.
+    fn nearest_outside<T>(&self, tree: &Tree<T>, id: NodeId) -> Option<NodeId> {
+        let is_expanded = |id| self.expanded.contains(&id);
+
+        let before = next_start(
+            &mut successors(Some(Edge::Start(id)), |edge| {
+                edge.prev_visible(tree, is_expanded)
+            })
+            .skip(1),
+        )
+        // Walking back from the first item reaches the root, which isn't an item.
+        .filter(|before| Some(*before) != tree.root());
+
+        // Walking on from the node's end skips its descendants. It enters no
+        // folder before reaching the first item, so folds don't matter.
+        before.or_else(|| next_start(&mut successors(Some(Edge::End(id)), |edge| edge.next(tree))))
+    }
+
     /// Selects the next visible item or the first one if no item is selected.
     ///
     /// # Examples
@@ -96,15 +140,11 @@ impl TreeState {
     /// use bawa::ui::tree::TreeState;
     ///
     /// let mut tree = Tree::default();
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    /// let a_c_d = tree.add_value("d");
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(a_c, a_c_d);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let a_c_d = tree.append_value(a_c, "d");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut state = TreeState::default();
     /// state.expanded.insert(a);
@@ -146,16 +186,11 @@ impl TreeState {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let a_c = tree.add_value("c");
-    /// let a_c_d = tree.add_value("d");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(a, a_c);
-    /// tree.append(a_c, a_c_d);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let a_c = tree.append_value(a, "c");
+    /// let a_c_d = tree.append_value(a_c, "d");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut state = TreeState::default();
     /// state.expanded.insert(a);
@@ -198,12 +233,9 @@ impl TreeState {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
     ///
     /// let mut state = TreeState::default();
     /// state.select_first(&tree);
@@ -224,14 +256,10 @@ impl TreeState {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// let b_c =  tree.add_value("c");
-    ///
-    /// tree.append(r, a);
-    /// tree.append(r, b);
-    /// tree.append(b, b_c);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
+    /// let b_c = tree.append_value(b, "c");
     ///
     /// let mut state = TreeState::default();
     /// state.expanded.insert(b);
@@ -248,5 +276,58 @@ impl TreeState {
                     .flatten()
             })
             .last();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TreeState;
+    use bawa_core::tree::Tree;
+    use std::collections::HashSet;
+
+    #[test]
+    fn removing_a_folder_forgets_its_descendants() {
+        let mut tree = Tree::default();
+        let r = tree.insert_root("r");
+        let a = tree.append_value(r, "a");
+        let b = tree.append_value(r, "b");
+        let b_c = tree.append_value(b, "c");
+        let b_d = tree.append_value(b, "d");
+        let e = tree.append_value(r, "e");
+
+        let mut state = TreeState {
+            selected: Some(b_d),
+            marked: HashSet::from([b_c, e]),
+            active: Some(b_c),
+            expanded: HashSet::from([b]),
+            ..TreeState::default()
+        };
+
+        state.remove(&mut tree, b);
+
+        assert_eq!(state.selected, Some(a));
+        assert_eq!(state.marked, HashSet::from([e]));
+        assert_eq!(state.active, None);
+        assert!(state.expanded.is_empty());
+    }
+
+    #[test]
+    fn removing_the_selected_first_item_selects_the_item_after_it() {
+        let mut tree = Tree::default();
+        let r = tree.insert_root("r");
+        let a = tree.append_value(r, "a");
+        tree.append_value(a, "x");
+        let b = tree.append_value(r, "b");
+        tree.append_value(r, "c");
+
+        let mut state = TreeState {
+            selected: Some(a),
+            expanded: HashSet::from([a]),
+            ..TreeState::default()
+        };
+
+        state.remove(&mut tree, a);
+
+        assert_eq!(state.selected, Some(b));
     }
 }

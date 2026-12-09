@@ -117,9 +117,10 @@ mod tests {
     /// Returns a widget listing four items, and their ids.
     fn widget_with_four_items() -> (Tree<'static>, Vec<NodeId>) {
         let mut tree = bawa_core::tree::Tree::default();
+        let root = tree.insert_root("r");
         let ids: Vec<_> = ["a", "b", "c", "d"]
             .into_iter()
-            .map(|value| tree.add_value(value))
+            .map(|value| tree.append_value(root, value))
             .collect();
 
         let items = ids.iter().map(|&id| TreeItem {

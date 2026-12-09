@@ -33,9 +33,8 @@ impl<T> Node<T> {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// tree.append(r, a);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
     ///
     /// assert_eq!(tree[a].parent(), Some(r));
     /// assert!(tree[r].parent().is_none());
@@ -54,11 +53,9 @@ impl<T> Node<T> {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// tree.append(r, a);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
     ///
     /// assert_eq!(tree[b].previous_sibling(), Some(a));
     /// assert!(tree[a].previous_sibling().is_none());
@@ -77,11 +74,9 @@ impl<T> Node<T> {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
-    /// tree.append(r, a);
-    /// tree.append(r, b);
+    /// let r = tree.insert_root("r");
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
     ///
     /// assert_eq!(tree[a].next_sibling(), Some(b));
     /// assert!(tree[b].next_sibling().is_none());
@@ -99,14 +94,12 @@ impl<T> Node<T> {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
+    /// let r = tree.insert_root("r");
     ///
     /// assert!(tree[r].first_child().is_none());
     ///
-    /// tree.append(r, a);
-    /// tree.append(r, b);
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
     ///
     /// assert_eq!(tree[r].first_child(), Some(a));
     /// ```
@@ -123,14 +116,12 @@ impl<T> Node<T> {
     ///
     /// let mut tree = Tree::default();
     ///
-    /// let r = tree.add_value("r");
-    /// let a = tree.add_value("a");
-    /// let b = tree.add_value("b");
+    /// let r = tree.insert_root("r");
     ///
     /// assert!(tree[r].last_child().is_none());
     ///
-    /// tree.append(r, a);
-    /// tree.append(r, b);
+    /// let a = tree.append_value(r, "a");
+    /// let b = tree.append_value(r, "b");
     ///
     /// assert_eq!(tree[r].last_child(), Some(b));
     /// ```
