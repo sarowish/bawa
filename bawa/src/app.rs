@@ -513,16 +513,30 @@ impl App {
         let entries = &mut profile.entries;
         let base_path = entries[context_id].path.clone();
 
+        // Marked entries go after the anchor: the selected entry, or its
+        // top-level ancestor when moving them to the top level. When the
+        // anchor is a folder they're moved into, they go first in it instead.
+        let (anchor, method): (NodeId, MoveMethod) = if top_level {
+            let ancestor = entries
+                .ancestors(selected)
+                .take_while(|id| Some(*id) != entries.root())
+                .last();
+            (ancestor.unwrap_or(selected), Tree::insert_after)
+        } else if entries[selected].is_folder() {
+            (selected, Tree::prepend)
+        } else {
+            (selected, Tree::insert_after)
+        };
+
         for id in self.tree_state.marked.drain() {
             let entry = &entries[id];
             let new_path = base_path.join(entry.name());
 
             if entry.path == new_path {
-                moved_in = true;
-                if entries[selected].is_folder() && !top_level {
-                    entries.move_entry(Tree::prepend, selected, id);
-                } else {
-                    entries.move_entry(Tree::insert_after, selected, id);
+                // Moving the anchor next to itself would leave it where it is.
+                if id != anchor {
+                    moved_in = true;
+                    entries.move_entry(method, anchor, id);
                 }
             } else if utils::check_for_dup(&new_path).is_err()
                 || std::fs::rename(&entry.path, new_path).is_err()
@@ -538,27 +552,7 @@ impl App {
         }
 
         if moved_outside > 0 {
-            let mut id = selected;
-            let method: fn(&mut Tree<Entry>, NodeId, NodeId);
-
-            if top_level {
-                if let Some(ancestor) = entries
-                    .ancestors(id)
-                    .take_while(|id| Some(*id) != entries.root())
-                    .last()
-                {
-                    id = ancestor;
-                }
-                method = Tree::insert_after;
-            } else {
-                method = if entries[id].is_folder() {
-                    Tree::prepend
-                } else {
-                    Tree::insert_after
-                }
-            }
-
-            self.pending_move = Some(HandleMove::new(moved_outside, id, method));
+            self.pending_move = Some(HandleMove::new(moved_outside, anchor, method));
         }
 
         if moved_in {
@@ -903,14 +897,17 @@ impl App {
     }
 }
 
+/// Moves the second node relative to the first, like [`Tree::insert_after`].
+type MoveMethod = fn(&mut Tree<Entry>, NodeId, NodeId);
+
 struct HandleMove {
     count: u32,
     relative: NodeId,
-    method: fn(&mut Tree<Entry>, NodeId, NodeId),
+    method: MoveMethod,
 }
 
 impl HandleMove {
-    fn new(count: u32, relative: NodeId, method: fn(&mut Tree<Entry>, NodeId, NodeId)) -> Self {
+    fn new(count: u32, relative: NodeId, method: MoveMethod) -> Self {
         Self {
             count,
             relative,
