@@ -398,9 +398,12 @@ impl HandleFileSystemEvent for Games {
         if matches!(self.active_game, Some(active_idx) if active_idx == idx) {
             for profile in &mut game.profiles.items {
                 profile.path = new_path.join(profile.name().as_ref());
-                profile
-                    .entries
-                    .update_paths(NodeId::root(), &profile.path)?;
+                // Only loaded profiles have entries to update.
+                if profile.entries.root().is_some() {
+                    profile
+                        .entries
+                        .update_paths(NodeId::root(), &profile.path)?;
+                }
             }
 
             let new_name = new_path.file_name().unwrap().to_string_lossy();
