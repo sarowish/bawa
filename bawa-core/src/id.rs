@@ -1,9 +1,59 @@
-//! The source of every kind of in-process id.
+//! In-process ids and the source of their values.
 
+use crate::tree::NodeId;
 use std::{
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Identifies a game of a library.
+///
+/// No two games get the same id in a process, even in different libraries.
+/// A game keeps its id when it's renamed. An id of a game that's gone, or of
+/// another library's game, never finds a game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GameId(NonZeroU64);
+
+impl GameId {
+    pub(crate) fn new() -> Self {
+        Self(next())
+    }
+}
+
+/// Identifies a profile of a library. Profile ids follow the same rules as
+/// [`GameId`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProfileId(NonZeroU64);
+
+impl ProfileId {
+    pub(crate) fn new() -> Self {
+        Self(next())
+    }
+}
+
+/// Identifies an entry of a profile: a save file or a folder. Entry ids
+/// follow the same rules as [`GameId`]s, and an entry keeps its id when it's
+/// moved inside its profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EntryId {
+    profile: ProfileId,
+    node: NodeId,
+}
+
+impl EntryId {
+    pub(crate) fn new(profile: ProfileId, node: NodeId) -> Self {
+        Self { profile, node }
+    }
+
+    /// Returns the profile the entry belongs to.
+    pub fn profile(self) -> ProfileId {
+        self.profile
+    }
+
+    pub(crate) fn node(self) -> NodeId {
+        self.node
+    }
+}
 
 /// The next id to issue. Every kind of id takes its values from here, so no
 /// value is ever issued twice in a process.

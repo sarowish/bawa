@@ -2,6 +2,7 @@ use std::ops::{Deref, DerefMut};
 
 use super::id::NodeId;
 
+#[derive(Debug)]
 pub struct Node<T> {
     pub(super) parent: Option<NodeId>,
     pub(super) previous_sibling: Option<NodeId>,

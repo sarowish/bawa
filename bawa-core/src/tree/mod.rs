@@ -18,6 +18,7 @@ macro_rules! skip_first {
     }};
 }
 
+#[derive(Debug)]
 pub struct Tree<T> {
     /// The map's order is arbitrary, so nodes are never iterated through it.
     /// Every walk starts from the root.
