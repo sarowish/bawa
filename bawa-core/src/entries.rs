@@ -146,9 +146,7 @@ impl<'a> Entries<'a> {
     /// `/`. Returns `None` if a name on the way isn't valid UTF-8, since it
     /// can't be written this way.
     pub fn relative_path(&self, id: EntryId) -> Option<String> {
-        let names = self.names(self.node(id)?);
-        let names = names.map(OsStr::to_str).collect::<Option<Vec<_>>>()?;
-        Some(names.join("/"))
+        entry::relative_path(self.tree, self.node(id)?)
     }
 
     /// Returns the entry at `path`, which is relative to the profile's folder

@@ -1,7 +1,7 @@
 use crate::{
     entry::{self, Entry},
     error::{Problem, Result},
-    format::{self, GameState, ProfileState, STATE_FILE},
+    format::{self, GameState, ProfileState, STATE_FILE, Unknown},
     fs,
     id::{GameId, ProfileId},
     tree::{NodeId, Tree},
@@ -26,6 +26,8 @@ struct GameContents {
     save_file_path: Option<PathBuf>,
     active_profile: Option<ProfileId>,
     profiles: Vec<Profile>,
+    /// The fields of the game's state file that this crate doesn't know.
+    unknown: Unknown,
 }
 
 impl Game {
@@ -73,6 +75,66 @@ impl Game {
         (self.contents.as_mut()?.profiles.iter_mut()).find(|profile| profile.id == id)
     }
 
+    /// Returns a game just created, with no profiles, as if it was read.
+    pub(crate) fn created(name: OsString, save_file_path: PathBuf) -> Self {
+        Self {
+            contents: Some(GameContents {
+                save_file_path: Some(save_file_path),
+                active_profile: None,
+                profiles: Vec::new(),
+                unknown: Unknown::new(),
+            }),
+            ..Self::new(name)
+        }
+    }
+
+    pub(crate) fn set_name(&mut self, name: OsString) {
+        self.name = name;
+    }
+
+    /// The changes below are only for a game that was read.
+    fn contents_mut(&mut self) -> &mut GameContents {
+        self.contents.as_mut().expect("the game was read")
+    }
+
+    pub(crate) fn set_save_file_path(&mut self, path: Option<PathBuf>) {
+        self.contents_mut().save_file_path = path;
+    }
+
+    pub(crate) fn set_active_profile(&mut self, id: Option<ProfileId>) {
+        self.contents_mut().active_profile = id;
+    }
+
+    /// Adds `profile` in its place by name.
+    pub(crate) fn add_profile(&mut self, profile: Profile) {
+        let profiles = &mut self.contents_mut().profiles;
+        profiles.push(profile);
+        fs::sort_by_name(profiles, Profile::name);
+    }
+
+    /// Renames the profile `id` and moves it to its place by name.
+    pub(crate) fn rename_profile(&mut self, id: ProfileId, name: OsString) {
+        let profiles = &mut self.contents_mut().profiles;
+        let profile = (profiles.iter_mut())
+            .find(|profile| profile.id == id)
+            .expect("the profile is in the game");
+        profile.name = name;
+        fs::sort_by_name(profiles, Profile::name);
+    }
+
+    /// Removes the profile `id`, which is no longer active if it was.
+    pub(crate) fn remove_profile(&mut self, id: ProfileId) {
+        let contents = self.contents_mut();
+        let index = (contents.profiles.iter())
+            .position(|profile| profile.id == id)
+            .expect("the profile is in the game");
+        contents.profiles.remove(index);
+
+        if contents.active_profile == Some(id) {
+            contents.active_profile = None;
+        }
+    }
+
     /// Reads the game's state and lists its profiles, or does both again.
     /// `path` is the game's folder.
     ///
@@ -96,9 +158,12 @@ impl Game {
             |name| Profile::new(name, self.id),
         );
 
-        let (active_profile, save_file_path) = state.map_or((None, None), |state| {
-            (state.active_profile, state.save_file_path)
-        });
+        let GameState {
+            active_profile,
+            save_file_path,
+            unknown,
+            ..
+        } = state.unwrap_or_default();
         let active_profile = active_profile.and_then(|name| {
             (profiles.iter())
                 .find(|profile| profile.name == *name)
@@ -106,12 +171,41 @@ impl Game {
         });
 
         self.contents = Some(GameContents {
-            save_file_path,
+            save_file_path: save_file_path.map(PathBuf::from),
             active_profile,
             profiles,
+            unknown,
         });
 
         Ok((problem, removed))
+    }
+
+    /// Writes the game's state to its state file. `path` is the game's
+    /// folder.
+    pub(crate) fn write(&self, path: &Path) -> Result<()> {
+        let contents = self
+            .contents
+            .as_ref()
+            .expect("only a game that was read is written");
+
+        // Names and paths that aren't valid UTF-8 can't be stored, and can't
+        // be made active or set either.
+        let active_profile = (contents.active_profile)
+            .and_then(|id| contents.profiles.iter().find(|profile| profile.id == id))
+            .and_then(|profile| profile.name.to_str())
+            .map(str::to_owned);
+        let save_file_path = (contents.save_file_path.as_deref())
+            .and_then(Path::to_str)
+            .map(str::to_owned);
+
+        let state = GameState {
+            active_profile,
+            save_file_path,
+            unknown: contents.unknown.clone(),
+            ..GameState::default()
+        };
+
+        format::write(&path.join(STATE_FILE), &state)
     }
 }
 
@@ -165,6 +259,17 @@ impl Profile {
         }
     }
 
+    /// Returns a profile just created, with no entries, as if it was read.
+    pub(crate) fn created(name: OsString, game: GameId) -> Self {
+        Self {
+            contents: Some(ProfileContents {
+                entries: entry::empty_tree(),
+                active_save: None,
+            }),
+            ..Self::new(name, game)
+        }
+    }
+
     pub fn id(&self) -> ProfileId {
         self.id
     }
@@ -200,8 +305,10 @@ impl Profile {
     /// can't be read.
     pub(crate) fn read(&mut self, path: &Path) -> Result<Option<Problem>> {
         let (state, problem) = format::read_or_problem::<ProfileState>(path.join(STATE_FILE));
-        let (active_save, listed) =
-            state.map_or((None, None), |state| (state.active_save, state.entries));
+        let ProfileState {
+            active_save,
+            entries: listed,
+        } = state.unwrap_or_default();
 
         let fresh = entry::read_tree(path, listed.unwrap_or_default())?;
 

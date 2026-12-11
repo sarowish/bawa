@@ -7,13 +7,13 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
-    mem,
+    iter, mem,
     path::Path,
 };
 use uuid::Uuid;
 
 /// A save file or a folder in a profile.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Entry {
     /// The name in its parent folder. Empty for a profile tree's root, which
     /// stands for the profile's folder and is never handed out as an entry.
@@ -52,15 +52,23 @@ impl Entry {
 ///
 /// Returns an error, and no tree, if a folder can't be read.
 pub(crate) fn read_tree(path: &Path, listed: Vec<EntryState>) -> Result<Tree<Entry>> {
-    let mut tree = Tree::default();
-    let root = tree.insert_root(Entry {
-        name: OsString::new(),
-        is_folder: true,
-        id: None,
-    });
+    let mut tree = empty_tree();
+    let root = tree.root().expect("the tree has a root");
     read_children(&mut tree, root, path, listed, &mut HashSet::new())?;
 
     Ok(tree)
+}
+
+/// Returns the tree of a profile with no entries: only its root, which stands
+/// for the profile's folder.
+pub(crate) fn empty_tree() -> Tree<Entry> {
+    let mut tree = Tree::default();
+    tree.insert_root(Entry {
+        is_folder: true,
+        ..Entry::default()
+    });
+
+    tree
 }
 
 /// Reads the folder at `path` into `tree` as `parent`'s children, then their
@@ -84,20 +92,27 @@ fn read_children(
 
     for state in listed {
         if let Some(item) = unlisted.remove(OsStr::new(&state.name)) {
-            ordered.push((item, state.id, state.entries.unwrap_or_default()));
+            ordered.push((item, Some(state)));
         }
     }
 
     let mut unlisted = unlisted.into_values().collect::<Vec<_>>();
     fs::sort_by_name(&mut unlisted, |item| &item.name);
-    ordered.extend(unlisted.into_iter().map(|item| (item, None, Vec::new())));
+    ordered.extend(unlisted.into_iter().map(|item| (item, None)));
 
-    for (item, id, children) in ordered {
-        let entry = Entry {
+    for (item, state) in ordered {
+        let mut entry = Entry {
             name: item.name.clone(),
             is_folder: item.is_folder,
-            id: id.filter(|id| ids.insert(*id)),
+            ..Entry::default()
         };
+        let mut children = Vec::new();
+
+        if let Some(state) = state {
+            entry.id = state.id.filter(|id| ids.insert(*id));
+            children = state.entries.unwrap_or_default();
+        }
+
         let node = tree.append_value(parent, entry);
 
         if item.is_folder {
@@ -182,14 +197,7 @@ pub(crate) fn merge(tree: &mut Tree<Entry>, mut fresh: Tree<Entry>) {
     // place when the entry is moved into it, and can't be inside the entry.
     for node in new {
         let parent = same[&fresh[node].parent().expect("only the root has no parent")];
-        let entry = mem::replace(
-            fresh.get_mut(node).expect("the node is in the fresh tree"),
-            Entry {
-                name: OsString::new(),
-                is_folder: false,
-                id: None,
-            },
-        );
+        let entry = mem::take(fresh.get_mut(node).expect("the node is in the fresh tree"));
 
         let kept = match same.get(&node) {
             Some(&old) => {
@@ -226,6 +234,22 @@ pub(crate) fn find_by_path(tree: &Tree<Entry>, path: &str) -> Option<NodeId> {
     }
 
     Some(id)
+}
+
+/// Returns the path of the entry `node`, relative to the profile's folder and
+/// joined with `/`. Returns `None` if a name on the way isn't valid UTF-8,
+/// since it can't be written this way.
+pub(crate) fn relative_path(tree: &Tree<Entry>, node: NodeId) -> Option<String> {
+    let mut names = iter::once(node)
+        .chain(tree.ancestors(node))
+        .map(|node| &tree[node])
+        // Only the root has no parent, and it isn't part of the path.
+        .filter(|entry| entry.parent().is_some())
+        .map(|entry| entry.name.to_str())
+        .collect::<Option<Vec<_>>>()?;
+    names.reverse();
+
+    Some(names.join("/"))
 }
 
 #[cfg(test)]

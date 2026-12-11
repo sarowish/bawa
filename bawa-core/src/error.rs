@@ -1,5 +1,5 @@
 use snafu::Snafu;
-use std::{ffi::OsString, fmt, io, path::PathBuf};
+use std::{ffi::OsString, fmt, io, path::PathBuf, sync::Arc};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -42,6 +42,56 @@ pub enum Error {
     /// The operation needs the profile's entries, which haven't been read.
     #[snafu(display("the entries of the profile {} haven't been read", profile.display()))]
     NotRead { profile: OsString },
+
+    /// Opening or locking the state directory's lock file, which keeps
+    /// processes from changing the state directory at the same time.
+    #[snafu(display("couldn't lock the state directory with {}", path.display()))]
+    Lock { path: PathBuf, source: io::Error },
+
+    /// Another process kept the state directory locked for too long.
+    #[snafu(display("another process is changing the state directory"))]
+    Busy,
+
+    #[snafu(display("couldn't write the state file {}", path.display()))]
+    WriteStateFile { path: PathBuf, source: io::Error },
+
+    /// The operation would write a state file with a problem, listed by
+    /// [`SaveLibrary::problems`](crate::SaveLibrary::problems). Nothing was
+    /// changed.
+    #[snafu(display("the state file {} has a problem, so it isn't changed", file.display()))]
+    StateNotWritable { file: PathBuf },
+
+    #[snafu(display("{} already exists", path.display()))]
+    NameTaken { path: PathBuf },
+
+    /// Only names that are valid UTF-8 can be stored as active.
+    #[snafu(display("{} isn't valid UTF-8, so it can't be made active", name.display()))]
+    NotUtf8 { name: OsString },
+
+    #[snafu(display("couldn't create the folder {}", path.display()))]
+    CreateFolder { path: PathBuf, source: io::Error },
+
+    #[snafu(display("couldn't rename {} to {}", from.display(), to.display()))]
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        source: io::Error,
+    },
+
+    #[snafu(display("couldn't remove {}", path.display()))]
+    Remove { path: PathBuf, source: io::Error },
+
+    #[snafu(display("{name:?} can't be used as a name: {reason}"))]
+    InvalidName {
+        name: String,
+        reason: InvalidNameReason,
+    },
+
+    #[snafu(display("{} can't be used as a save file path: {reason}", path.display()))]
+    InvalidSaveFilePath {
+        path: PathBuf,
+        reason: InvalidSaveFilePathReason,
+    },
 }
 
 /// The kind of thing an id identifies.
@@ -62,22 +112,100 @@ impl fmt::Display for IdKind {
     }
 }
 
-/// A state file the library can't use as it is. The library never writes
-/// the file while the problem lasts.
-#[derive(Debug)]
+/// Why a name can't be used for a game, a profile or an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidNameReason {
+    Empty,
+    /// The name contains `/`, or on Windows `\` or `:`, which Windows reads
+    /// as a drive or as a stream of a file.
+    Separator,
+    /// Names starting with a dot are hidden: they belong to bawa or to the
+    /// system.
+    StartsWithDot,
+    ControlCharacter,
+    /// On Windows only, which drops a trailing dot or space from a name
+    /// without saying so.
+    EndsWithDotOrSpace,
+    /// On Windows only: a name like `CON` or `NUL.txt` refers to a device.
+    Reserved,
+}
+
+impl fmt::Display for InvalidNameReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "names can't be empty",
+            Self::Separator if cfg!(windows) => r"names can't contain /, \ or :",
+            Self::Separator => "names can't contain /",
+            Self::StartsWithDot => "names can't start with a dot",
+            Self::ControlCharacter => "names can't contain control characters",
+            Self::EndsWithDotOrSpace => "names can't end with a dot or a space",
+            Self::Reserved => "the name is reserved by Windows",
+        })
+    }
+}
+
+/// Why a path can't be used as a game's save file path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidSaveFilePathReason {
+    /// The path isn't absolute, so it would depend on the working directory.
+    Relative,
+    /// The path isn't valid UTF-8, which state files can't store.
+    NotUtf8,
+    /// The path ends in a root, a prefix or `..`.
+    NoFileName,
+    /// Loading a save would write into the state directory.
+    InsideStateDir,
+    Folder,
+}
+
+impl fmt::Display for InvalidSaveFilePathReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Relative => "the path must be absolute",
+            Self::NotUtf8 => "the path must be valid UTF-8",
+            Self::NoFileName => "the path must end in a file name",
+            Self::InsideStateDir => "the path can't be inside the state directory",
+            Self::Folder => "the path is a folder, not a file",
+        })
+    }
+}
+
+/// Something that keeps the library from working as usual, without keeping
+/// it from working. Most often, a state file the library can't use as it is,
+/// and never writes while the problem lasts.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Problem {
+    /// The state file, or the lock file for
+    /// [`LockingUnavailable`](ProblemKind::LockingUnavailable).
     pub file: PathBuf,
     pub kind: ProblemKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ProblemKind {
     /// The file couldn't be read or parsed. The folder it belongs to is
     /// shown in the order found on disk.
-    Unreadable(Error),
+    Unreadable(Arc<Error>),
     /// The file was written by a version of bawa with a newer, incompatible
     /// format. Whatever this version understands of it is still used.
     NewerVersion { major: u32 },
+    /// The system can't lock the lock file, so the library changes the state
+    /// directory without keeping other processes from changing it at the same
+    /// time.
+    LockingUnavailable,
+}
+
+impl ProblemKind {
+    /// Returns `true` if both are the same kind of problem. Two unreadable
+    /// files are, whatever their errors.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NewerVersion { major: a }, Self::NewerVersion { major: b }) => a == b,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
 }

@@ -1,6 +1,11 @@
 //! Builds state directories on disk for tests.
 
-use bawa_core::{Entries, ProfileId, SaveLibrary};
+#![allow(
+    dead_code,
+    reason = "each test file is its own crate, which uses only some of these"
+)]
+
+use bawa_core::{Change, Entries, Parent, ProfileId, SaveLibrary};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tempfile::TempDir;
@@ -108,5 +113,85 @@ pub fn top_level_names(entries: &Entries) -> Vec<String> {
                 .to_string_lossy()
                 .into_owned()
         })
+        .collect()
+}
+
+/// Describes `change` in a few words, with paths relative to `root`, the
+/// state directory, so tests can compare lists of changes.
+pub fn describe(change: &Change, root: &Path) -> String {
+    let name = |name: &std::ffi::OsStr| name.to_string_lossy().into_owned();
+
+    match change {
+        Change::GameAdded(game) => format!("game added {}", name(&game.name)),
+        Change::GameRemoved(game) => format!("game removed {}", name(&game.name)),
+        Change::GameRenamed { game, old_name } => {
+            format!("game renamed {} -> {}", name(old_name), name(&game.name))
+        }
+        Change::ActiveGameChanged(Some(game)) => format!("active game {}", name(&game.name)),
+        Change::ActiveGameChanged(None) => "no active game".to_owned(),
+        Change::SaveFilePathChanged { game, path } => {
+            format!("save file path of {} {path:?}", name(&game.name))
+        }
+        Change::ProfileAdded(profile) => format!("profile added {}", name(&profile.name)),
+        Change::ProfileRemoved(profile) => format!("profile removed {}", name(&profile.name)),
+        Change::ProfileRenamed { profile, old_name } => {
+            format!(
+                "profile renamed {} -> {}",
+                name(old_name),
+                name(&profile.name)
+            )
+        }
+        Change::ActiveProfileChanged { game, profile } => match profile {
+            Some(profile) => format!(
+                "active profile of {} {}",
+                name(&game.name),
+                name(&profile.name)
+            ),
+            None => format!("no active profile of {}", name(&game.name)),
+        },
+        Change::EntryAdded(entry) => format!("entry added {}", path(&entry.relative_path)),
+        Change::EntryRemoved(entry) => format!("entry removed {}", path(&entry.relative_path)),
+        Change::EntryRenamed { entry, old_name } => {
+            format!(
+                "entry renamed {} -> {}",
+                name(old_name),
+                path(&entry.relative_path)
+            )
+        }
+        Change::EntryMoved(entry) => format!("entry moved {}", path(&entry.relative_path)),
+        Change::EntriesReordered {
+            parent: Parent::Profile(_),
+        } => "entries reordered at the top".to_owned(),
+        Change::EntriesReordered {
+            parent: Parent::Folder(_),
+        } => "entries reordered in a folder".to_owned(),
+        Change::ActiveSaveChanged { save, .. } => match save {
+            Some(save) => format!("active save {}", path(&save.relative_path)),
+            None => "no active save".to_owned(),
+        },
+        Change::ProblemFound(problem) => {
+            format!(
+                "problem found {}",
+                problem.file.strip_prefix(root).unwrap().display()
+            )
+        }
+        Change::ProblemCleared { file } => {
+            format!(
+                "problem cleared {}",
+                file.strip_prefix(root).unwrap().display()
+            )
+        }
+        _ => format!("{change:?}"),
+    }
+}
+
+fn path(path: &Option<String>) -> &str {
+    path.as_deref().unwrap_or("<not UTF-8>")
+}
+
+/// Describes the changes `library` collected since they were last drained.
+pub fn drain(library: &mut SaveLibrary, root: &Path) -> Vec<String> {
+    (library.drain_changes())
+        .map(|change| describe(&change, root))
         .collect()
 }

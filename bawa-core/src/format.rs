@@ -23,10 +23,16 @@
 //! Names are stored as UTF-8 strings, and paths inside a profile are joined
 //! with `/` on every system.
 
-use crate::error::{ParseStateFileSnafu, Problem, ProblemKind, ReadStateFileSnafu, Result};
-use serde::{Deserialize, de::DeserializeOwned};
+use crate::{
+    error::{
+        ParseStateFileSnafu, Problem, ProblemKind, ReadStateFileSnafu, Result, WriteStateFileSnafu,
+    },
+    fs,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned, de::IgnoredAny};
+use serde_json::{Map, Value};
 use snafu::ResultExt;
-use std::{fs, io, path::Path, path::PathBuf};
+use std::{io, path::Path, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 /// The name of every state file.
@@ -35,22 +41,44 @@ pub(crate) const STATE_FILE: &str = ".state.json";
 /// The newest major version of the format this crate reads and writes.
 pub(crate) const MAJOR: u32 = 1;
 
+/// The newest minor version of [`MAJOR`] this crate knows, which it writes
+/// whatever minor version it read.
+pub(crate) const MINOR: u32 = 0;
+
+/// The fields of a state file, or of an entry in one, that this crate
+/// doesn't know. They're written back unchanged.
+pub(crate) type Unknown = Map<String, Value>;
+
+// Each state type reads the version along with the rest, so it isn't taken
+// for an unknown field. It's written by `write`.
+
 /// The state file in the state directory.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub(crate) struct RootState {
+    #[serde(rename = "version", skip_serializing)]
+    pub _version: IgnoredAny,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_game: Option<String>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// The state file in a game's folder.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub(crate) struct GameState {
+    #[serde(rename = "version", skip_serializing)]
+    pub _version: IgnoredAny,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_profile: Option<String>,
     /// Where the game reads its save file from, as an absolute path.
-    pub save_file_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_file_path: Option<String>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// The state file in a profile's folder.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct ProfileState {
     /// The path of the active save, relative to the profile's folder.
     pub active_save: Option<String>,
@@ -94,7 +122,7 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<ReadState<T>> {
         major: u32,
     }
 
-    let bytes = match fs::read(path) {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ReadState::Missing),
         Err(error) => return Err(error).context(ReadStateFileSnafu { path }),
@@ -135,10 +163,47 @@ pub(crate) fn read_or_problem<T: DeserializeOwned>(path: PathBuf) -> (Option<T>,
             None,
             Some(Problem {
                 file: path,
-                kind: ProblemKind::Unreadable(error),
+                kind: ProblemKind::Unreadable(Arc::new(error)),
             }),
         ),
     }
+}
+
+/// Writes `state` to the state file at `path`, with the newest version this
+/// crate knows. The file is replaced as a whole, so a crash leaves either
+/// the old file or the new one.
+///
+/// Must not be called for a file with a problem: writing one that couldn't be
+/// read would lose what couldn't be read, and writing one with a newer major
+/// version would lose what this crate doesn't know.
+pub(crate) fn write<T: Serialize>(path: &Path, state: &T) -> Result<()> {
+    #[derive(Serialize)]
+    struct Stamped<'a, T> {
+        version: Version,
+        #[serde(flatten)]
+        state: &'a T,
+    }
+
+    #[derive(Serialize)]
+    struct Version {
+        major: u32,
+        minor: u32,
+    }
+
+    let stamped = Stamped {
+        version: Version {
+            major: MAJOR,
+            minor: MINOR,
+        },
+        state,
+    };
+
+    // Every field is a string, an id or JSON already, and maps have string
+    // keys, so this can't fail.
+    let mut bytes = serde_json::to_vec_pretty(&stamped).expect("state is valid JSON");
+    bytes.push(b'\n');
+
+    fs::write_atomic(path, &bytes).context(WriteStateFileSnafu { path })
 }
 
 #[cfg(test)]
