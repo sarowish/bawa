@@ -63,9 +63,7 @@ pub(crate) struct ProfileState {
 #[derive(Deserialize)]
 pub(crate) struct EntryState {
     pub name: String,
-    /// Only parsed, so a file with a malformed id doesn't parse.
-    #[serde(rename = "id")]
-    _id: Option<Uuid>,
+    pub id: Option<Uuid>,
     /// The order of a folder's entries.
     pub entries: Option<Vec<EntryState>>,
 }

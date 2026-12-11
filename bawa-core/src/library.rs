@@ -3,20 +3,33 @@ use crate::{
     error::{CreateStateDirSnafu, IdKind, NotReadSnafu, Problem, Result, StaleIdSnafu},
     format::{self, RootState, STATE_FILE},
     fs,
-    game::{Game, Profile},
+    game::{self, Game, Profile},
     id::{GameId, ProfileId},
 };
 use snafu::{OptionExt, ResultExt};
-use std::{ffi::OsStr, path::PathBuf};
+use std::{
+    ffi::OsStr,
+    mem,
+    path::{Path, PathBuf},
+};
 
 /// The saves bawa manages: a state directory holding a folder for each game,
 /// each game's folder holding a folder for each profile, and each profile's
 /// folder holding save files and folders of them, called entries.
 ///
-/// Opening a library only lists its games. A game's profiles are read with
-/// [`read_game`](Self::read_game), and a profile's entries with
+/// Opening a library only lists its games, and
+/// [`read_games`](Self::read_games) lists them again. A game's profiles are
+/// read with [`read_game`](Self::read_game), and a profile's entries with
 /// [`read_profile`](Self::read_profile), or both for the active game and
 /// profile with [`read_active`](Self::read_active).
+///
+/// Each of these methods reads again what was read before, so the library
+/// can follow changes made by other processes, and what's still there keeps
+/// its id. Games and profiles are recognized by name, so a renamed one gets a
+/// new id. Entries are recognized by the id stored for them in the profile's
+/// state, or else by their name and folder, so an entry renamed or moved
+/// without updating the profile's state, as a file manager does, gets a new
+/// id too.
 ///
 /// Names starting with a dot are left out at every level.
 #[derive(Debug)]
@@ -43,28 +56,15 @@ impl SaveLibrary {
         let path = path.into();
         std::fs::create_dir_all(&path).context(CreateStateDirSnafu { path: &path })?;
 
-        let (state, problem) = format::read_or_problem::<RootState>(path.join(STATE_FILE));
-
-        let mut folders = fs::read_folder(&path)?;
-        folders.retain(|item| item.is_folder);
-        fs::sort_by_name(&mut folders, |item| &item.name);
-
-        let games = (folders.into_iter())
-            .map(|item| Game::new(item.name))
-            .collect::<Vec<_>>();
-
-        let active_game = state.and_then(|state| state.active_game).and_then(|name| {
-            (games.iter())
-                .find(|game| game.name() == OsStr::new(&name))
-                .map(Game::id)
-        });
-
-        Ok(Self {
+        let mut library = Self {
             path,
-            games,
-            active_game,
-            problems: problem.into_iter().collect(),
-        })
+            games: Vec::new(),
+            active_game: None,
+            problems: Vec::new(),
+        };
+        library.read_games()?;
+
+        Ok(library)
     }
 
     /// The games, sorted by name.
@@ -115,29 +115,73 @@ impl SaveLibrary {
         &self.problems
     }
 
-    /// Reads the game's state and lists its profiles. Does nothing if the
-    /// game was read before.
+    /// Reads the state directory's state and lists its games again. Games
+    /// that are still there stay as they were, read or not; new ones are
+    /// added unread.
+    ///
+    /// Problems with the directory's state file don't keep it from being
+    /// read; they're listed by [`problems`](Self::problems). Returns an error,
+    /// and leaves the library as it was, if the directory can't be listed.
+    pub fn read_games(&mut self) -> Result<()> {
+        let file = self.path.join(STATE_FILE);
+        let (state, problem) = format::read_or_problem::<RootState>(file.clone());
+
+        let mut folders = fs::read_folder(&self.path)?;
+        folders.retain(|item| item.is_folder);
+        fs::sort_by_name(&mut folders, |item| &item.name);
+
+        let (games, removed) = game::keep_by_name(
+            mem::take(&mut self.games),
+            folders.into_iter().map(|item| item.name),
+            Game::name,
+            Game::new,
+        );
+        self.games = games;
+
+        self.active_game = state.and_then(|state| state.active_game).and_then(|name| {
+            (self.games.iter())
+                .find(|game| game.name() == OsStr::new(&name))
+                .map(Game::id)
+        });
+
+        self.set_problem(&file, problem);
+        for name in removed {
+            let path = self.path.join(name);
+            self.forget_problems_in(&path);
+        }
+
+        Ok(())
+    }
+
+    /// Reads the game's state and lists its profiles, or does both again.
+    /// When read again, profiles that are still there stay as they were,
+    /// read or not; new ones are added unread.
     ///
     /// Problems with the game's state file don't keep it from being read;
     /// they're listed by [`problems`](Self::problems). Returns an error, and
-    /// leaves the game unread, if its folder can't be listed.
+    /// leaves the game as it was, if its folder can't be listed.
     pub fn read_game(&mut self, id: GameId) -> Result<()> {
         let game = (self.games.iter_mut())
             .find(|game| game.id() == id)
             .context(StaleIdSnafu { kind: IdKind::Game })?;
 
-        let problem = game.read(&self.path.join(game.name()))?;
-        self.problems.extend(problem);
+        let path = self.path.join(game.name());
+        let (problem, removed) = game.read(&path)?;
+
+        self.set_problem(&path.join(STATE_FILE), problem);
+        for name in removed {
+            self.forget_problems_in(&path.join(name));
+        }
 
         Ok(())
     }
 
-    /// Reads the profile's state and entries. Does nothing if the profile was
-    /// read before.
+    /// Reads the profile's state and entries, or reads them again. When read
+    /// again, the entries that are still there keep their ids.
     ///
     /// Problems with the profile's state file don't keep it from being read;
     /// they're listed by [`problems`](Self::problems). Returns an error, and
-    /// leaves the profile unread, if one of its folders can't be read.
+    /// leaves the profile as it was, if one of its folders can't be read.
     pub fn read_profile(&mut self, id: ProfileId) -> Result<()> {
         let (game_path, profile) = (self.games.iter_mut())
             .find_map(|game| {
@@ -148,10 +192,25 @@ impl SaveLibrary {
                 kind: IdKind::Profile,
             })?;
 
-        let problem = profile.read(&game_path.join(profile.name()))?;
-        self.problems.extend(problem);
+        let path = game_path.join(profile.name());
+        let problem = profile.read(&path)?;
+        self.set_problem(&path.join(STATE_FILE), problem);
 
         Ok(())
+    }
+
+    /// Replaces the problem listed for the state file at `file`, if any, with
+    /// `problem`.
+    fn set_problem(&mut self, file: &Path, problem: Option<Problem>) {
+        self.problems.retain(|problem| problem.file != file);
+        self.problems.extend(problem);
+    }
+
+    /// Forgets the problems with the state files in the folder at `path` and
+    /// its subfolders, which are gone.
+    fn forget_problems_in(&mut self, path: &Path) {
+        self.problems
+            .retain(|problem| !problem.file.starts_with(path));
     }
 
     /// Reads the active game, then that game's active profile, like

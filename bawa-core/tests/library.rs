@@ -1,8 +1,12 @@
 mod common;
 
-use bawa_core::{Error, IdKind, ProblemKind, SaveLibrary, default_state_dir};
+use bawa_core::{
+    EntryId, Error, GameId, IdKind, ProblemKind, ProfileId, SaveLibrary, default_state_dir,
+};
 use common::{Fixture, open_profile, state_file, top_level_names};
 use serde_json::json;
+use std::fs;
+use uuid::Uuid;
 
 #[test]
 fn unreadable_profile_state_is_a_problem_and_left_unchanged() {
@@ -157,21 +161,227 @@ fn ids_from_another_library_are_stale() {
     assert!(library.entries(profile).unwrap().get(other_entry).is_none());
 }
 
+/// The stored id `n`, as another process would have written it.
+fn uuid(n: u128) -> Uuid {
+    Uuid::from_u128(n)
+}
+
+/// Returns the id of the game named `name`, which must exist.
+fn game_id(library: &SaveLibrary, name: &str) -> GameId {
+    library.game_by_name(name).unwrap().id()
+}
+
+/// Returns the ids of the entries at `paths`, which must exist.
+fn entry_ids<const N: usize>(
+    library: &SaveLibrary,
+    profile: ProfileId,
+    paths: [&str; N],
+) -> [EntryId; N] {
+    let entries = library.entries(profile).unwrap();
+    paths.map(|path| entries.entry_by_path(path).unwrap())
+}
+
 #[test]
 fn reading_a_profile_again_keeps_its_entry_ids() {
     let fixture = Fixture::new();
-    fixture.file("g/p/e");
+    fixture.file("g/p/a").file("g/p/b").file("g/p/c");
+    fixture.state(
+        "g/p",
+        json!({ "active_save": "a", "entries": [{ "name": "a" }, { "name": "b" }] }),
+    );
 
     let (mut library, profile) = open_profile(&fixture, "g", "p");
-    let entry = library
-        .entries(profile)
-        .unwrap()
-        .entry_by_path("e")
-        .unwrap();
+    let [a, b, c] = entry_ids(&library, profile, ["a", "b", "c"]);
 
+    fixture.remove("g/p/b").file("g/p/d");
+    fixture.state(
+        "g/p",
+        json!({ "active_save": "c", "entries": [{ "name": "c" }, { "name": "a" }] }),
+    );
     library.read_profile(profile).unwrap();
 
-    assert!(library.entries(profile).unwrap().get(entry).is_some());
+    let entries = library.entries(profile).unwrap();
+    assert_eq!(top_level_names(&entries), ["c", "a", "d"]);
+    assert_eq!(entries.entry_by_path("a"), Some(a));
+    assert_eq!(entries.entry_by_path("c"), Some(c));
+    assert!(entries.get(b).is_none());
+    assert_eq!(entries.active_save(), Some(c));
+}
+
+#[test]
+fn entries_renamed_and_moved_with_their_stored_ids_keep_their_ids() {
+    let fixture = Fixture::new();
+    fixture.file("g/p/f/s").folder("g/p/h");
+    fixture.state(
+        "g/p",
+        json!({ "entries": [
+            { "name": "f", "id": uuid(1), "entries": [{ "name": "s", "id": uuid(2) }] },
+            { "name": "h", "id": uuid(3) },
+        ] }),
+    );
+
+    let (mut library, profile) = open_profile(&fixture, "g", "p");
+    let [f, s] = entry_ids(&library, profile, ["f", "f/s"]);
+
+    fs::rename(
+        fixture.path().join("g/p/f"),
+        fixture.path().join("g/p/h/f2"),
+    )
+    .unwrap();
+    fixture.state(
+        "g/p",
+        json!({ "entries": [
+            { "name": "h", "id": uuid(3), "entries": [
+                { "name": "f2", "id": uuid(1), "entries": [{ "name": "s", "id": uuid(2) }] },
+            ] },
+        ] }),
+    );
+    library.read_profile(profile).unwrap();
+
+    assert_eq!(entry_ids(&library, profile, ["h/f2", "h/f2/s"]), [f, s]);
+}
+
+#[test]
+fn a_different_entry_with_the_same_name_gets_a_new_id() {
+    let fixture = Fixture::new();
+    fixture.file("g/p/x").file("g/p/y");
+    fixture.state(
+        "g/p",
+        json!({ "entries": [{ "name": "x", "id": uuid(1) }] }),
+    );
+
+    let (mut library, profile) = open_profile(&fixture, "g", "p");
+    let [x, y] = entry_ids(&library, profile, ["x", "y"]);
+
+    // `x` was replaced by a save with another id, and the file `y` by a
+    // folder.
+    fixture.remove("g/p/y").file("g/p/y/z");
+    fixture.state(
+        "g/p",
+        json!({ "entries": [{ "name": "x", "id": uuid(2) }] }),
+    );
+    library.read_profile(profile).unwrap();
+
+    let entries = library.entries(profile).unwrap();
+    assert!(entries.get(x).is_none());
+    assert!(entries.get(y).is_none());
+
+    let y = entries.entry_by_path("y").unwrap();
+    assert!(entries.get(y).unwrap().is_folder());
+}
+
+#[test]
+fn an_entry_moved_out_of_a_removed_folder_keeps_its_id() {
+    let fixture = Fixture::new();
+    fixture.file("g/p/f/s");
+    fixture.state(
+        "g/p",
+        json!({ "entries": [{ "name": "f", "entries": [{ "name": "s", "id": uuid(1) }] }] }),
+    );
+
+    let (mut library, profile) = open_profile(&fixture, "g", "p");
+    let [s] = entry_ids(&library, profile, ["f/s"]);
+
+    fixture.remove("g/p/f").file("g/p/s");
+    fixture.state(
+        "g/p",
+        json!({ "entries": [{ "name": "s", "id": uuid(1) }] }),
+    );
+    library.read_profile(profile).unwrap();
+
+    let entries = library.entries(profile).unwrap();
+    assert_eq!(entries.entry_by_path("s"), Some(s));
+    assert_eq!(entries.entry_by_path("f"), None);
+}
+
+#[test]
+fn a_state_file_that_breaks_and_is_fixed_is_a_problem_only_meanwhile() {
+    let fixture = Fixture::new();
+    fixture.file("g/p/a").file("g/p/b");
+    let state = json!({ "entries": [{ "name": "b", "id": uuid(1) }] });
+    fixture.state("g/p", state.clone());
+
+    let (mut library, profile) = open_profile(&fixture, "g", "p");
+    let [a, b] = entry_ids(&library, profile, ["a", "b"]);
+
+    fixture.write(&state_file("g/p"), "{");
+    library.read_profile(profile).unwrap();
+    library.read_profile(profile).unwrap();
+
+    let [problem] = library.problems() else {
+        panic!("expected one problem, got {:?}", library.problems());
+    };
+    assert!(matches!(problem.kind, ProblemKind::Unreadable(_)));
+
+    let entries = library.entries(profile).unwrap();
+    assert_eq!(top_level_names(&entries), ["a", "b"]);
+    assert_eq!(entry_ids(&library, profile, ["a", "b"]), [a, b]);
+
+    fixture.state("g/p", state);
+    library.read_profile(profile).unwrap();
+
+    assert!(library.problems().is_empty());
+    let entries = library.entries(profile).unwrap();
+    assert_eq!(top_level_names(&entries), ["b", "a"]);
+    assert_eq!(entry_ids(&library, profile, ["a", "b"]), [a, b]);
+}
+
+#[test]
+fn reading_a_game_again_keeps_the_profiles_still_there() {
+    let fixture = Fixture::new();
+    fixture.file("g/p1/e").folder("g/p2");
+    fixture.write(&state_file("g/p2"), "{");
+
+    let (mut library, p1) = open_profile(&fixture, "g", "p1");
+    let [e] = entry_ids(&library, p1, ["e"]);
+    let game = library.game_by_name("g").unwrap();
+    let p2 = game.profile_by_name("p2").unwrap().id();
+    library.read_profile(p2).unwrap();
+    assert_eq!(library.problems().len(), 1);
+
+    fixture.remove("g/p2").folder("g/p3");
+    library.read_game(game_id(&library, "g")).unwrap();
+
+    assert!(matches!(
+        library.profile(p2),
+        Err(Error::StaleId {
+            kind: IdKind::Profile
+        })
+    ));
+    assert!(library.problems().is_empty());
+
+    assert_eq!(entry_ids(&library, p1, ["e"]), [e]);
+
+    let game = library.game_by_name("g").unwrap();
+    assert!(!game.profile_by_name("p3").unwrap().is_read());
+}
+
+#[test]
+fn reading_the_games_again_keeps_the_games_still_there() {
+    let fixture = Fixture::new();
+    fixture.folder("a/p").folder("b");
+    fixture.state("", json!({ "active_game": "a" }));
+    fixture.write(&state_file("b"), "{");
+
+    let mut library = fixture.open();
+    let [a, b] = ["a", "b"].map(|name| game_id(&library, name));
+    library.read_game(a).unwrap();
+    library.read_game(b).unwrap();
+    assert_eq!(library.problems().len(), 1);
+
+    fixture.remove("b").folder("c");
+    fixture.state("", json!({ "active_game": "c" }));
+    library.read_games().unwrap();
+
+    assert!(matches!(
+        library.game(b),
+        Err(Error::StaleId { kind: IdKind::Game })
+    ));
+    assert!(library.problems().is_empty());
+
+    assert_eq!(game_id(&library, "a"), a);
+    assert!(library.game(a).unwrap().profiles().is_some());
+    assert_eq!(library.active_game(), Some(game_id(&library, "c")));
 }
 
 #[test]
@@ -271,8 +481,18 @@ mod unix {
         ));
 
         library.read_profile(profile).unwrap();
+        let s = (library.entries(profile).unwrap())
+            .entry_by_path("f/s")
+            .unwrap();
+
+        // Reading it again fails the same way, but keeps what was read.
+        fs::set_permissions(&folder, Permissions::from_mode(0o000)).unwrap();
+        let result = library.read_profile(profile);
+        fs::set_permissions(&folder, Permissions::from_mode(0o755)).unwrap();
+
+        assert!(matches!(result, Err(Error::ReadFolder { .. })));
         let entries = library.entries(profile).unwrap();
-        assert!(entries.entry_by_path("f/s").is_some());
+        assert_eq!(entries.entry_by_path("f/s"), Some(s));
     }
 
     #[test]

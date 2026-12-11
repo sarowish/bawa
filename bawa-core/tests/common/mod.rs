@@ -43,6 +43,19 @@ impl Fixture {
         self
     }
 
+    /// Removes the file or folder at `path`, relative to the state directory.
+    pub fn remove(&self, path: &str) -> &Self {
+        let path = self.path().join(path);
+
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+
+        self
+    }
+
     /// Writes the state file of the folder at `folder`, relative to the state
     /// directory, with the current format version and the fields of `state`.
     pub fn state(&self, folder: &str, mut state: Value) -> &Self {

@@ -5,10 +5,12 @@ use crate::{
     tree::{NodeId, Tree},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
+    mem,
     path::Path,
 };
+use uuid::Uuid;
 
 /// A save file or a folder in a profile.
 #[derive(Debug)]
@@ -17,6 +19,11 @@ pub struct Entry {
     /// stands for the profile's folder and is never handed out as an entry.
     name: OsString,
     is_folder: bool,
+    /// The id stored for the entry in the profile's state, if any. Unlike the
+    /// in-process [`EntryId`](crate::EntryId), it stays the same across
+    /// processes, and identifies the entry when it's read again after being
+    /// renamed or moved.
+    id: Option<Uuid>,
 }
 
 impl Entry {
@@ -40,25 +47,30 @@ impl Entry {
 /// in their stored order, followed by the rest sorted by name. Listed names
 /// that aren't in the folder are left out.
 ///
+/// An id stored for more than one entry is kept only for the first of them,
+/// in depth-first order, so no two entries of the tree share an id.
+///
 /// Returns an error, and no tree, if a folder can't be read.
 pub(crate) fn read_tree(path: &Path, listed: Vec<EntryState>) -> Result<Tree<Entry>> {
     let mut tree = Tree::default();
     let root = tree.insert_root(Entry {
         name: OsString::new(),
         is_folder: true,
+        id: None,
     });
-    read_children(&mut tree, root, path, listed)?;
+    read_children(&mut tree, root, path, listed, &mut HashSet::new())?;
 
     Ok(tree)
 }
 
 /// Reads the folder at `path` into `tree` as `parent`'s children, then their
-/// children.
+/// children. `ids` holds the ids given to entries so far.
 fn read_children(
     tree: &mut Tree<Entry>,
     parent: NodeId,
     path: &Path,
     listed: Vec<EntryState>,
+    ids: &mut HashSet<Uuid>,
 ) -> Result<()> {
     let items = fs::read_folder(path)?;
 
@@ -72,27 +84,133 @@ fn read_children(
 
     for state in listed {
         if let Some(item) = unlisted.remove(OsStr::new(&state.name)) {
-            ordered.push((item, state.entries.unwrap_or_default()));
+            ordered.push((item, state.id, state.entries.unwrap_or_default()));
         }
     }
 
     let mut unlisted = unlisted.into_values().collect::<Vec<_>>();
     fs::sort_by_name(&mut unlisted, |item| &item.name);
-    ordered.extend(unlisted.into_iter().map(|item| (item, Vec::new())));
+    ordered.extend(unlisted.into_iter().map(|item| (item, None, Vec::new())));
 
-    for (item, children) in ordered {
+    for (item, id, children) in ordered {
         let entry = Entry {
             name: item.name.clone(),
             is_folder: item.is_folder,
+            id: id.filter(|id| ids.insert(*id)),
         };
-        let id = tree.append_value(parent, entry);
+        let node = tree.append_value(parent, entry);
 
         if item.is_folder {
-            read_children(tree, id, &path.join(&item.name), children)?;
+            read_children(tree, node, &path.join(&item.name), children, ids)?;
         }
     }
 
     Ok(())
+}
+
+/// Updates `tree`, a profile's entries as read before, to match `fresh`, the
+/// same profile read again, and keeps the node ids of the entries that are
+/// still there.
+///
+/// An entry of `fresh` is the same as an entry of `tree`, if both are of the
+/// same kind, and:
+/// 1. both have the same stored id, wherever they are in the profile, so an
+///    entry renamed or moved by a process that kept its id keeps its node;
+/// 2. or else, both have the same name and their parents are the same,
+///    unless both have stored ids that differ.
+///
+/// Entries of `tree` that are the same as a fresh one take its name, id and
+/// place. The other entries of `tree` are removed, with their descendants,
+/// and the other fresh ones are added.
+pub(crate) fn merge(tree: &mut Tree<Entry>, mut fresh: Tree<Entry>) {
+    let root = tree.root().expect("a profile's tree has a root");
+    let fresh_root = fresh.root().expect("a profile's tree has a root");
+
+    // Depth-first, so each entry comes after its parent.
+    let old = tree.iter_ids().skip(1).collect::<Vec<_>>();
+    let new = fresh.iter_ids().skip(1).collect::<Vec<_>>();
+
+    // Each fresh node's counterpart in `tree`.
+    let mut same = HashMap::from([(fresh_root, root)]);
+    let mut taken = HashSet::from([root]);
+
+    let by_id = (old.iter())
+        .filter_map(|&node| Some((tree[node].id?, node)))
+        .collect::<HashMap<_, _>>();
+
+    // Ids are matched first, so an entry renamed by another process isn't
+    // taken by a new entry with its old name.
+    for &node in &new {
+        let entry = &fresh[node];
+
+        if let Some(&old) = entry.id.and_then(|id| by_id.get(&id))
+            && tree[old].is_folder == entry.is_folder
+        {
+            same.insert(node, old);
+            taken.insert(old);
+        }
+    }
+
+    for &node in &new {
+        if same.contains_key(&node) {
+            continue;
+        }
+
+        let entry = &fresh[node];
+        let parent = entry.parent().expect("only the root has no parent");
+        let Some(&old_parent) = same.get(&parent) else {
+            continue;
+        };
+
+        let old = tree.children(old_parent).find(|old| {
+            let old_entry = &tree[*old];
+            !taken.contains(old)
+                && old_entry.name == entry.name
+                && old_entry.is_folder == entry.is_folder
+                && !matches!((old_entry.id, entry.id), (Some(a), Some(b)) if a != b)
+        });
+
+        if let Some(old) = old {
+            same.insert(node, old);
+            taken.insert(old);
+        }
+    }
+
+    // Each entry is appended to its parent in the fresh order, so the entries
+    // left before them in each folder are the ones to remove. Parents come
+    // before their children, so an entry's new parent is already in its final
+    // place when the entry is moved into it, and can't be inside the entry.
+    for node in new {
+        let parent = same[&fresh[node].parent().expect("only the root has no parent")];
+        let entry = mem::replace(
+            fresh.get_mut(node).expect("the node is in the fresh tree"),
+            Entry {
+                name: OsString::new(),
+                is_folder: false,
+                id: None,
+            },
+        );
+
+        let kept = match same.get(&node) {
+            Some(&old) => {
+                *tree.get_mut(old).expect("the node is in the tree") = entry;
+                tree.append(parent, old);
+                old
+            }
+            None => tree.append_value(parent, entry),
+        };
+
+        same.insert(node, kept);
+    }
+
+    // The entries kept were moved out of the folders removed here, so this
+    // only removes entries that are gone. A removed folder takes its
+    // descendants along, so they may be gone already.
+    for node in old {
+        if !taken.contains(&node) {
+            tree.remove(node);
+        }
+    }
 }
 
 /// Returns the entry at `path`, which is relative to the profile's folder and
@@ -118,8 +236,9 @@ mod tests {
         tree::{NodeId, Tree},
     };
     use serde_json::json;
-    use std::fs;
+    use std::{fs, path::Path};
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     fn listed(value: serde_json::Value) -> Vec<EntryState> {
         serde_json::from_value(value).unwrap()
@@ -137,16 +256,21 @@ mod tests {
             .unwrap()
     }
 
+    /// Creates empty files at `paths`, relative to `dir`, with their parent
+    /// folders.
+    fn files(dir: &Path, paths: &[&str]) {
+        for path in paths {
+            let file = dir.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+    }
+
     #[test]
     fn listed_entries_come_first_and_unlisted_ones_follow_sorted() {
         let dir = TempDir::new().unwrap();
         let path = dir.path();
-
-        for name in ["e", "b", "A", "c", "D", ".hidden", "f/x", "f/y"] {
-            let file = path.join(name);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, "").unwrap();
-        }
+        files(path, &["e", "b", "A", "c", "D", ".hidden", "f/x", "f/y"]);
 
         let tree = read_tree(
             path,
@@ -163,5 +287,33 @@ mod tests {
         let root = tree.root().unwrap();
         assert_eq!(child_names(&tree, root), ["c", "f", "A", "b", "D", "e"]);
         assert_eq!(child_names(&tree, child(&tree, root, "f")), ["y", "x"]);
+    }
+
+    #[test]
+    fn an_id_stored_twice_is_kept_for_the_first_entry_depth_first() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        files(path, &["f/x", "b", "c", "g/y"]);
+
+        let [u, v] = [1, 2].map(Uuid::from_u128);
+        let tree = read_tree(
+            path,
+            listed(json!([
+                { "name": "f", "entries": [{ "name": "x", "id": u }] },
+                { "name": "b", "id": u },
+                { "name": "c", "id": v },
+                { "name": "g", "entries": [{ "name": "y", "id": v }] },
+            ])),
+        )
+        .unwrap();
+
+        let root = tree.root().unwrap();
+        let id = |parent, name| tree[child(&tree, parent, name)].id;
+        let [f, g] = ["f", "g"].map(|name| child(&tree, root, name));
+
+        assert_eq!(id(f, "x"), Some(u));
+        assert_eq!(id(root, "b"), None);
+        assert_eq!(id(root, "c"), Some(v));
+        assert_eq!(id(g, "y"), None);
     }
 }
