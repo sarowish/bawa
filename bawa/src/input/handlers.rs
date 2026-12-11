@@ -10,7 +10,7 @@ use crate::{
     fuzzy_finder::FuzzyFinder,
     game::{
         Games,
-        creation::{CreatingGame, PRESETS_AVAILABLE, Step},
+        creation::{CreatingGame, Step},
     },
     help::Help,
     message::set_msg_if_error,
@@ -179,15 +179,11 @@ fn handle_key_game_creation_mode(key: KeyEvent, app: &mut App) -> bool {
             if let Some(command) = KEY_BINDINGS.game_selection.get(&key) {
                 match command {
                     GameSelectionCommand::Select => {
-                        let selected_preset = presets.get_selected().unwrap();
-                        let paths = if matches!(presets.state.selected(), Some(0)) {
-                            selected_preset.get_from_documents_dir()
-                        } else {
-                            selected_preset.get_from_data_dir()
-                        };
-
-                        match paths {
+                        match presets.get_selected().unwrap().save_files() {
                             Ok(paths) => {
+                                let paths = (paths.iter())
+                                    .map(|path| path.to_string_lossy().into_owned())
+                                    .collect();
                                 state.step =
                                     Step::SaveFileLocations(StatefulList::with_items(paths));
                             }
@@ -448,7 +444,7 @@ fn abort(app: &mut App) {
             Step::EnterPath => {
                 app.footer_input = None;
 
-                if PRESETS_AVAILABLE {
+                if !bawa_core::presets().is_empty() {
                     app.game_creation.step = Step::PresetOrManual(false);
                 } else {
                     app.leave_save_file_path();

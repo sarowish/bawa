@@ -14,8 +14,8 @@ pub enum Error {
     #[snafu(display("couldn't create the state directory {}", path.display()))]
     CreateStateDir { path: PathBuf, source: io::Error },
 
-    /// Listing a folder: the state directory, a game's folder, or a folder
-    /// inside a profile.
+    /// Listing a folder: the state directory, a game's folder, a folder
+    /// inside a profile, or the folder a game keeps its saves in.
     #[snafu(display("couldn't read the folder {}", path.display()))]
     ReadFolder { path: PathBuf, source: io::Error },
 
@@ -33,6 +33,11 @@ pub enum Error {
     /// The id belongs to something that was removed, or to another library.
     #[snafu(display("the {kind} no longer exists"))]
     StaleId { kind: IdKind },
+
+    /// Finding a preset's save files: the system doesn't say where one of
+    /// the user's folders is.
+    #[snafu(display("couldn't find the user's {folder} folder"))]
+    FindUserFolder { folder: &'static str },
 
     /// The operation needs the profile's entries, which haven't been read.
     #[snafu(display("the entries of the profile {} haven't been read", profile.display()))]

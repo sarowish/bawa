@@ -8,7 +8,7 @@ use crate::{
     },
     game::{
         Games,
-        creation::{CreatingGame, PRESETS_AVAILABLE, Step},
+        creation::{CreatingGame, Step},
         profile::Profile,
     },
     help::Help,
@@ -280,7 +280,7 @@ impl App {
     /// Starts choosing the game's save-file path: between a preset and
     /// entering it, or, on systems without presets, by entering it.
     pub fn choose_save_file_path(&mut self) {
-        if PRESETS_AVAILABLE {
+        if !bawa_core::presets().is_empty() {
             self.game_creation.step = Step::PresetOrManual(false);
         } else {
             self.enter_save_file_path();
