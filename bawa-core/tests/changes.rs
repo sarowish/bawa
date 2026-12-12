@@ -1,6 +1,7 @@
 mod common;
 
-use common::{Fixture, drain, open_profile, state_file};
+use bawa_core::{Change, Parent, Position};
+use common::{Fixture, drain, entry, open_profile, state_file};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -150,4 +151,30 @@ fn deleting_the_active_profile_reports_its_entries_removed_first() {
     library.track_changes(false);
     library.track_changes(true);
     assert_eq!(drain(&mut library, fixture.path()), Vec::<String>::new());
+}
+
+#[test]
+fn reordering_a_folder_reports_that_folder_and_moving_reports_the_entry() {
+    let fixture = Fixture::new();
+    fixture.file("g/p/f/a").file("g/p/f/b").file("g/p/s");
+    let (mut library, profile) = open_profile(&fixture, "g", "p");
+    let [f, a, b, s] = ["f", "f/a", "f/b", "s"].map(|path| entry(&library, profile, path));
+    library.track_changes(true);
+
+    library.move_entries([b], Position::Before(a)).unwrap();
+    let changes = library.drain_changes().collect::<Vec<_>>();
+    assert!(
+        matches!(
+            changes[..],
+            [Change::EntriesReordered {
+                parent: Parent::Folder(folder)
+            }] if folder == f
+        ),
+        "{changes:?}"
+    );
+
+    library
+        .move_entries([s], Position::Last(Parent::Folder(f)))
+        .unwrap();
+    assert_eq!(drain(&mut library, fixture.path()), ["entry moved f/s"]);
 }

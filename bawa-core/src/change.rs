@@ -6,6 +6,7 @@ use crate::{
     game::Profile,
     id::{EntryId, GameId, ProfileId},
     library::SaveLibrary,
+    position::Parent,
     tree::{NodeId, Tree},
 };
 use std::{
@@ -43,13 +44,6 @@ pub struct EntryRef {
     /// `None` if a name on the way isn't valid UTF-8. See
     /// [`Entries::relative_path`](crate::Entries::relative_path).
     pub relative_path: Option<String>,
-}
-
-/// Where entries are: at the top of a profile, or in a folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Parent {
-    Profile(ProfileId),
-    Folder(EntryId),
 }
 
 /// A change to a library, collected while
@@ -115,6 +109,16 @@ pub enum Change {
         profile: ProfileRef,
         save: Option<EntryRef>,
     },
+    /// The save was copied to its game's save file by this library, after
+    /// the save was made active, if it was.
+    SaveLoaded {
+        save: EntryRef,
+    },
+    /// The save's contents were replaced with its game's save file by this
+    /// library.
+    SaveReplaced {
+        save: EntryRef,
+    },
 
     /// A problem was found, or a file's problem changed.
     ProblemFound(Problem),
@@ -153,6 +157,14 @@ impl Changes {
     /// Adds the changes from `before` to `after`.
     pub fn record(&mut self, before: &Snapshot, after: &Snapshot) {
         diff(before, after, &mut self.queue);
+    }
+
+    /// Adds `change`, if changes are tracked, for what leaves nothing in the
+    /// library for [`record`](Self::record) to find, like a load.
+    pub fn push(&mut self, change: Change) {
+        if self.tracking {
+            self.queue.push(change);
+        }
     }
 }
 
@@ -249,7 +261,7 @@ impl ProfileSnapshot {
     }
 }
 
-fn entry_ref(tree: &Tree<Entry>, profile: ProfileId, node: NodeId) -> EntryRef {
+pub(crate) fn entry_ref(tree: &Tree<Entry>, profile: ProfileId, node: NodeId) -> EntryRef {
     EntryRef {
         id: EntryId::new(profile, node),
         name: tree[node].name().to_owned(),

@@ -1,14 +1,15 @@
 use crate::{
     error::Result,
-    format::EntryState,
+    format::{EntryState, LISTED_DEPTH, Unknown},
     fs,
     tree::{NodeId, Tree},
 };
+use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     iter, mem,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -24,9 +25,32 @@ pub struct Entry {
     /// processes, and identifies the entry when it's read again after being
     /// renamed or moved.
     id: Option<Uuid>,
+    /// Data other apps keep about the entry in the profile's state.
+    metadata: Map<String, Value>,
+    /// The fields stored for the entry in the profile's state that this crate
+    /// doesn't know.
+    unknown: Unknown,
 }
 
 impl Entry {
+    /// Returns an entry just created, with nothing stored for it yet.
+    pub(crate) fn new(name: OsString, is_folder: bool) -> Self {
+        Self {
+            name,
+            is_folder,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn set_name(&mut self, name: OsString) {
+        self.name = name;
+    }
+
+    /// The id stored for the entry in the profile's state, if any.
+    pub(crate) fn stored_id(&self) -> Option<Uuid> {
+        self.id
+    }
+
     pub fn name(&self) -> &OsStr {
         &self.name
     }
@@ -110,6 +134,8 @@ fn read_children(
 
         if let Some(state) = state {
             entry.id = state.id.filter(|id| ids.insert(*id));
+            entry.metadata = state.metadata;
+            entry.unknown = state.unknown;
             children = state.entries.unwrap_or_default();
         }
 
@@ -236,20 +262,92 @@ pub(crate) fn find_by_path(tree: &Tree<Entry>, path: &str) -> Option<NodeId> {
     Some(id)
 }
 
-/// Returns the path of the entry `node`, relative to the profile's folder and
-/// joined with `/`. Returns `None` if a name on the way isn't valid UTF-8,
-/// since it can't be written this way.
-pub(crate) fn relative_path(tree: &Tree<Entry>, node: NodeId) -> Option<String> {
+/// Returns the names of the entry `node`'s ancestors below the root, then its
+/// own, from the top down. None for the root.
+fn names(tree: &Tree<Entry>, node: NodeId) -> Vec<&OsStr> {
     let mut names = iter::once(node)
         .chain(tree.ancestors(node))
         .map(|node| &tree[node])
         // Only the root has no parent, and it isn't part of the path.
         .filter(|entry| entry.parent().is_some())
-        .map(|entry| entry.name.to_str())
-        .collect::<Option<Vec<_>>>()?;
+        .map(|entry| entry.name.as_os_str())
+        .collect::<Vec<_>>();
     names.reverse();
 
+    names
+}
+
+/// Returns the first name on the path of the entry `node` that isn't valid
+/// UTF-8, from the top down, if any.
+pub(crate) fn non_utf8_name(tree: &Tree<Entry>, node: NodeId) -> Option<OsString> {
+    (names(tree, node).into_iter())
+        .find(|name| name.to_str().is_none())
+        .map(OsStr::to_owned)
+}
+
+/// Returns the path of the entry `node`, or of the profile's folder for the
+/// root. `profile` is the profile's folder.
+pub(crate) fn path(tree: &Tree<Entry>, node: NodeId, profile: &Path) -> PathBuf {
+    let mut path = profile.to_owned();
+    path.extend(names(tree, node));
+
+    path
+}
+
+/// Returns the path of the entry `node`, relative to the profile's folder and
+/// joined with `/`. Returns `None` if a name on the way isn't valid UTF-8,
+/// since it can't be written this way.
+pub(crate) fn relative_path(tree: &Tree<Entry>, node: NodeId) -> Option<String> {
+    let names = (names(tree, node).into_iter())
+        .map(OsStr::to_str)
+        .collect::<Option<Vec<_>>>()?;
+
     Some(names.join("/"))
+}
+
+/// Returns how the profile's state lists its entries: the top-level ones,
+/// each folder followed by its entries.
+///
+/// Entries the state has no id for get a new one, which is kept for them, so
+/// it's the same the next time they're written. Entries whose names aren't
+/// valid UTF-8 can't be listed, and neither can entries deeper than
+/// [`LISTED_DEPTH`]: they're left out, with their descendants, and come after
+/// the listed ones when the profile is read again.
+pub(crate) fn to_states(tree: &mut Tree<Entry>) -> Vec<EntryState> {
+    let root = tree.root().expect("a profile's tree has a root");
+    states_below(tree, root, 1)
+}
+
+/// Returns how the profile's state lists the children of `parent`, which are
+/// `depth` folders deep, then their children.
+fn states_below(tree: &mut Tree<Entry>, parent: NodeId, depth: usize) -> Vec<EntryState> {
+    let children = tree.children(parent).collect::<Vec<_>>();
+    let mut states = Vec::with_capacity(children.len());
+
+    for node in children {
+        let entry = tree.get_mut(node).expect("the node is in the tree");
+        let Some(name) = entry.name.to_str().map(str::to_owned) else {
+            continue;
+        };
+
+        let id = *entry.id.get_or_insert_with(Uuid::now_v7);
+        let (metadata, unknown) = (entry.metadata.clone(), entry.unknown.clone());
+        let is_folder = entry.is_folder;
+
+        let entries = (is_folder && depth < LISTED_DEPTH)
+            .then(|| states_below(tree, node, depth + 1))
+            .filter(|entries| !entries.is_empty());
+
+        states.push(EntryState {
+            name,
+            id: Some(id),
+            metadata,
+            entries,
+            unknown,
+        });
+    }
+
+    states
 }
 
 #[cfg(test)]

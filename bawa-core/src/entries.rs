@@ -7,7 +7,7 @@ use crate::{
         traverse::{Edge, Traverse},
     },
 };
-use std::{ffi::OsStr, iter, path::PathBuf};
+use std::path::PathBuf;
 
 /// An entry reached by [`Entries::walk`], with its depth: 0 for top-level
 /// entries.
@@ -138,8 +138,7 @@ impl<'a> Entries<'a> {
 
     /// Returns the entry's path, starting with the state directory's path.
     pub fn path(&self, id: EntryId) -> Option<PathBuf> {
-        let names = self.names(self.node(id)?);
-        Some(names.fold(self.path.clone(), |path, name| path.join(name)))
+        Some(entry::path(self.tree, self.node(id)?, &self.path))
     }
 
     /// Returns the entry's path relative to the profile's folder, joined with
@@ -153,19 +152,5 @@ impl<'a> Entries<'a> {
     /// and joined with `/`.
     pub fn entry_by_path(&self, path: &str) -> Option<EntryId> {
         entry::find_by_path(self.tree, path).map(|node| self.id(node))
-    }
-
-    /// Returns the names of the entry's ancestors below the root, then its
-    /// own, from the top down.
-    fn names(&self, node: NodeId) -> impl Iterator<Item = &'a OsStr> + use<'a> {
-        let (tree, root) = (self.tree, self.root);
-
-        let mut nodes = iter::once(node)
-            .chain(tree.ancestors(node))
-            .take_while(|node| *node != root)
-            .collect::<Vec<_>>();
-        nodes.reverse();
-
-        nodes.into_iter().map(move |node| tree[node].name())
     }
 }

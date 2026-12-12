@@ -6,8 +6,10 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
+    iter,
     path::{Component, Path, PathBuf},
 };
+use tempfile::NamedTempFile;
 
 /// A file or folder found in a folder.
 pub(crate) struct FolderItem {
@@ -70,19 +72,104 @@ pub(crate) fn sort_by_name<T>(items: &mut [T], name: impl Fn(&T) -> &OsStr) {
 /// The bytes go to a temporary file in the same folder first, hidden by its
 /// leading dot, which is then renamed over `path`.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let folder = path.parent().expect("a file path has a parent");
-
-    let mut temp = tempfile::Builder::new()
-        .prefix(".tmp")
-        .tempfile_in(folder)?;
+    let mut temp = temp_file_in(parent(path))?;
     temp.write_all(bytes)?;
     // Without this, the rename could reach the disk before the contents.
     temp.as_file().sync_all()?;
+
+    persist(temp, path)
+}
+
+/// Writes `bytes` to the file at `path`, replacing it as a whole if it
+/// exists, like [`write_atomic`], but without waiting for the disk. After a
+/// crash, the file may hold its old contents, `bytes`, or nothing, so it's
+/// only for files that can be lost.
+pub(crate) fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut temp = temp_file_in(parent(path))?;
+    temp.write_all(bytes)?;
     temp.persist(path).map_err(|error| error.error)?;
 
-    // On Unix, the rename is only on the disk once the folder is.
+    Ok(())
+}
+
+/// Copies the file at `from` to a new temporary file in `folder`, hidden by
+/// its leading dot, and waits for the copy to reach the disk. Moving it into
+/// place then gives a whole copy, or none, even after a crash.
+pub(crate) fn stage_copy(from: &Path, folder: &Path) -> io::Result<NamedTempFile> {
+    let mut source = fs::File::open(from)?;
+    let mut temp = temp_file_in(folder)?;
+    io::copy(&mut source, temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+
+    Ok(temp)
+}
+
+/// Moves `temp` to `path`, replacing what's there, and waits for the move
+/// to reach the disk. `temp` must be in the same folder as `path`.
+pub(crate) fn persist(temp: NamedTempFile, path: &Path) -> io::Result<()> {
+    temp.persist(path).map_err(|error| error.error)?;
+    sync_folder(parent(path))
+}
+
+/// Moves `temp` into `folder`, which holds it, under the first of `names`
+/// that's free, and waits for the move to reach the disk. Returns the name
+/// used.
+///
+/// Nothing is replaced, even if another process creates a file under one of
+/// the names meanwhile: the next name is tried instead. Fails with
+/// [`io::ErrorKind::AlreadyExists`] if every name is taken.
+pub(crate) fn persist_under_free_name(
+    mut temp: NamedTempFile,
+    folder: &Path,
+    names: impl IntoIterator<Item = String>,
+) -> io::Result<String> {
+    for name in names {
+        match temp.persist_noclobber(folder.join(&name)) {
+            Ok(_) => {
+                sync_folder(folder)?;
+                return Ok(name);
+            }
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => temp = error.file,
+            Err(error) => return Err(error.error),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "every name is taken",
+    ))
+}
+
+/// Returns the names a file named `name` can take, so it doesn't replace
+/// another: `name` itself, then `name (2)`, `name (3)`, and so on, with the
+/// number before the last extension, like `ER0000 (2).sl2`.
+pub(crate) fn numbered_names(name: &str) -> impl Iterator<Item = String> + '_ {
+    let numbered = (2..).map(move |n: u64| match name.rsplit_once('.') {
+        Some((stem, extension)) => format!("{stem} ({n}).{extension}"),
+        None => format!("{name} ({n})"),
+    });
+
+    iter::once(name.to_owned()).chain(numbered)
+}
+
+/// Returns a new temporary file in `folder`, hidden by its leading dot.
+fn temp_file_in(folder: &Path) -> io::Result<NamedTempFile> {
+    tempfile::Builder::new().prefix(".tmp").tempfile_in(folder)
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent().expect("a file path has a parent")
+}
+
+/// Waits for the changes to the names in `folder` to reach the disk. On
+/// Unix, a rename is only on the disk once its folder is; elsewhere, it is
+/// with the file.
+fn sync_folder(folder: &Path) -> io::Result<()> {
     #[cfg(unix)]
     fs::File::open(folder)?.sync_all()?;
+
+    #[cfg(not(unix))]
+    let _ = folder;
 
     Ok(())
 }
@@ -192,7 +279,7 @@ pub(crate) fn real_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{rename_no_replace, sort_by_name};
+    use super::{numbered_names, rename_no_replace, sort_by_name};
     use std::{ffi::OsStr, fs, io};
     use tempfile::TempDir;
 
@@ -202,6 +289,21 @@ mod tests {
         sort_by_name(&mut names, |name| name);
 
         assert_eq!(names, ["A", "a", "B", "b", "c"].map(OsStr::new));
+    }
+
+    #[test]
+    fn numbers_go_before_the_last_extension() {
+        let first_three = |name| numbered_names(name).take(3).collect::<Vec<_>>();
+
+        assert_eq!(
+            first_three("ER0000.sl2"),
+            ["ER0000.sl2", "ER0000 (2).sl2", "ER0000 (3).sl2"]
+        );
+        assert_eq!(first_three("SAVE"), ["SAVE", "SAVE (2)", "SAVE (3)"]);
+        assert_eq!(
+            first_three("a.tar.gz"),
+            ["a.tar.gz", "a.tar (2).gz", "a.tar (3).gz"]
+        );
     }
 
     #[test]

@@ -1,20 +1,26 @@
 use crate::{
-    change::{Change, Changes, Snapshot},
+    change::{self, Change, Changes, Snapshot},
     entries::Entries,
+    entry::{self, Entry},
     error::{
-        CreateFolderSnafu, CreateStateDirSnafu, IdKind, NameTakenSnafu, NotReadSnafu, NotUtf8Snafu,
-        Problem, ProblemKind, RemoveSnafu, RenameSnafu, Result, StaleIdSnafu,
-        StateNotWritableSnafu,
+        CopySnafu, CreateFolderSnafu, CreateStateDirSnafu, EntriesFailedSnafu, Error, IdKind,
+        InvalidSaveFilePathReason, InvalidSaveFilePathSnafu, LoadNotRecordedSnafu, LoadSnafu,
+        MoveIntoItselfSnafu, NameTakenSnafu, NoSaveFilePathSnafu, NotAFolderSnafu, NotASaveSnafu,
+        NotReadSnafu, NotUtf8Snafu, OtherProfileSnafu, Problem, ProblemKind, RemoveSnafu,
+        RenameSnafu, Result, StaleIdSnafu, StateNotWritableSnafu,
     },
-    format::{self, RootState, STATE_FILE, Unknown},
+    format::{self, LoadedSave, RootState, STATE_FILE, Unknown},
     fs,
-    game::{self, Game, Profile},
-    id::{GameId, ProfileId},
+    game::{self, Game, Profile, ProfileContents},
+    id::{EntryId, GameId, ProfileId},
     lock::{Guard, LockFile},
-    validate::{validate_name, validate_save_file_path},
+    position::{Parent, Place, Position},
+    tree::NodeId,
+    validate::{ensure_outside_state_dir, validate_name, validate_save_file_path},
 };
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     io, mem,
     path::{Path, PathBuf},
@@ -490,6 +496,501 @@ impl SaveLibrary {
         )
     }
 
+    /// Creates a folder named `name` at `at`, and returns its id. The profile
+    /// is read if it wasn't.
+    pub fn create_folder(&mut self, at: Position, name: &str) -> Result<EntryId> {
+        validate_name(name)?;
+        let profile = at.profile();
+        let game = self.profile(profile)?.game();
+
+        self.changing(
+            |library| library.read_profile_again(profile, game),
+            |library| {
+                let path = library.profile_path(profile)?;
+                let place = find_place(library.contents(profile)?, &path, at)?;
+                library.ensure_writable(&path.join(STATE_FILE))?;
+
+                let contents = library.contents_mut(profile)?;
+                let entries = &mut contents.entries;
+                let parent = place.parent(entries);
+                create_folder(&entry::path(entries, parent, &path).join(name))?;
+
+                let node = entries.append_value(parent, Entry::new(name.into(), true));
+                place.put(entries, node);
+                contents.write(&path)?;
+
+                Ok(EntryId::new(profile, node))
+            },
+        )
+    }
+
+    /// Renames the entry. It keeps its id, and the profile's active save stays
+    /// active, whether it's the entry or inside it.
+    pub fn rename_entry(&mut self, id: EntryId, name: &str) -> Result<()> {
+        validate_name(name)?;
+        let profile = id.profile();
+        let game = self.profile(profile)?.game();
+
+        self.changing(
+            |library| library.read_profile_again(profile, game),
+            |library| {
+                let path = library.profile_path(profile)?;
+                let contents = library.contents(profile)?;
+                let node = find_entry(contents, id)?;
+                if contents.entries[node].name() == name {
+                    return Ok(());
+                }
+
+                library.ensure_writable(&path.join(STATE_FILE))?;
+
+                let from = entry::path(&contents.entries, node, &path);
+                rename(&from, &from.with_file_name(name))?;
+
+                let contents = library.contents_mut(profile)?;
+                let entry = (contents.entries.get_mut(node)).expect("the entry is in the profile");
+                entry.set_name(name.into());
+                contents.write(&path)
+            },
+        )
+    }
+
+    /// Moves the entries to `to`, in the order they have in their profile,
+    /// whatever their order here. They keep their ids, and the profile's
+    /// active save stays active.
+    ///
+    /// An entry inside a folder that's also moved goes with the folder. If
+    /// `to` is before or after one of the entries, that entry stays where it
+    /// is, and the others gather around it in their order: the ones that come
+    /// before it go right before it, and the others right after it.
+    ///
+    /// Fails before moving anything if the entry or folder `to` names is gone,
+    /// or if it names a save as the folder to move into. Otherwise, an entry
+    /// that can't be moved is skipped, and the others are moved; then the
+    /// method fails with [`Error::EntriesFailed`](crate::Error::EntriesFailed),
+    /// listing why each entry skipped couldn't be moved. Entries can only be
+    /// moved inside their profile.
+    pub fn move_entries(
+        &mut self,
+        ids: impl IntoIterator<Item = EntryId>,
+        to: Position,
+    ) -> Result<()> {
+        let ids = unique(ids);
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let profile = to.profile();
+        let game = self.profile(profile)?.game();
+
+        self.changing(
+            |library| library.read_profile_again(profile, game),
+            |library| {
+                let path = library.profile_path(profile)?;
+                let contents = library.contents(profile)?;
+                let mut place = find_place(contents, &path, to)?;
+                library.ensure_writable(&path.join(STATE_FILE))?;
+
+                let (ours, others) =
+                    (ids.into_iter()).partition::<Vec<_>, _>(|id| id.profile() == profile);
+                let mut failed = (others.into_iter())
+                    .map(|id| (id, OtherProfileSnafu.build()))
+                    .collect::<Vec<_>>();
+                let nodes = select_entries(contents, ours, &mut failed);
+
+                let contents = library.contents_mut(profile)?;
+                let entries = &mut contents.entries;
+                let parent = place.parent(entries);
+                let parent_path = entry::path(entries, parent, &path);
+                let mut moved = false;
+
+                // An anchor that's moved too stays put: the entries before it
+                // go before it, and the ones after it, after it.
+                let anchor = place.anchor().filter(|anchor| nodes.contains(anchor));
+                if let Some(anchor) = anchor {
+                    place = Place::Before(anchor);
+                }
+
+                for node in nodes {
+                    if Some(node) == anchor {
+                        place = Place::After(node);
+                        continue;
+                    }
+
+                    let id = EntryId::new(profile, node);
+                    if node == parent || entries.ancestors(parent).any(|folder| folder == node) {
+                        let path = entry::path(entries, node, &path);
+                        failed.push((id, MoveIntoItselfSnafu { path }.build()));
+                        continue;
+                    }
+
+                    if entries[node].parent() != Some(parent) {
+                        let from = entry::path(entries, node, &path);
+                        if let Err(error) = rename(&from, &parent_path.join(entries[node].name())) {
+                            failed.push((id, error));
+                            continue;
+                        }
+                    }
+
+                    place = place.put(entries, node);
+                    moved = true;
+                }
+
+                if moved {
+                    contents.write(&path)?;
+                }
+
+                entries_failed(failed)
+            },
+        )
+    }
+
+    /// Deletes the entries, with everything in the folders among them. If the
+    /// active save of their profile is deleted, the profile has no active save
+    /// anymore. The entries can be in different profiles.
+    ///
+    /// Fails before deleting anything if the state file of one of the profiles
+    /// has a problem. Otherwise, an entry that can't be deleted is skipped,
+    /// and the others are deleted; then the method fails with
+    /// [`Error::EntriesFailed`](crate::Error::EntriesFailed), listing why
+    /// each entry skipped couldn't be deleted. What's left of a folder that
+    /// couldn't be deleted completely stays.
+    pub fn delete_entries(&mut self, ids: impl IntoIterator<Item = EntryId>) -> Result<()> {
+        let ids = unique(ids);
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        // The profiles of the entries, and their games. The entries of a
+        // profile that's already gone fail as stale.
+        let (mut profiles, mut games) = (Vec::new(), Vec::new());
+        for id in &ids {
+            let Ok(profile) = self.profile(id.profile()) else {
+                continue;
+            };
+
+            if !profiles.contains(&profile.id()) {
+                profiles.push(profile.id());
+            }
+            if !games.contains(&profile.game()) {
+                games.push(profile.game());
+            }
+        }
+
+        self.changing(
+            |library| {
+                library.read_games_unlocked()?;
+                for &game in &games {
+                    if library.game(game).is_ok() {
+                        library.read_game_unlocked(game)?;
+                    }
+                }
+                for &profile in &profiles {
+                    if library.profile(profile).is_ok() {
+                        library.read_profile_unlocked(profile)?;
+                    }
+                }
+
+                Ok(())
+            },
+            |library| {
+                let profiles = (profiles.iter().copied())
+                    .filter(|profile| library.profile(*profile).is_ok())
+                    .collect::<Vec<_>>();
+                for &profile in &profiles {
+                    library.ensure_writable(&library.profile_path(profile)?.join(STATE_FILE))?;
+                }
+
+                let (ours, gone) =
+                    (ids.into_iter()).partition::<Vec<_>, _>(|id| profiles.contains(&id.profile()));
+                let stale = || StaleIdSnafu {
+                    kind: IdKind::Entry,
+                };
+                let mut failed = (gone.into_iter())
+                    .map(|id| (id, stale().build()))
+                    .collect::<Vec<_>>();
+
+                for profile in profiles {
+                    let ids = (ours.iter().copied()).filter(|id| id.profile() == profile);
+                    library.delete_in_profile(profile, ids, &mut failed)?;
+                }
+
+                entries_failed(failed)
+            },
+        )
+    }
+
+    /// Deletes the entries `ids` of the profile, for
+    /// [`delete_entries`](Self::delete_entries), adding the ids of the
+    /// entries that can't be deleted to `failed`.
+    fn delete_in_profile(
+        &mut self,
+        profile: ProfileId,
+        ids: impl IntoIterator<Item = EntryId>,
+        failed: &mut Vec<(EntryId, Error)>,
+    ) -> Result<()> {
+        let path = self.profile_path(profile)?;
+        let contents = self.contents_mut(profile)?;
+        let nodes = select_entries(contents, ids, failed);
+        let (mut changed, mut partly) = (false, false);
+
+        for node in nodes {
+            let entry_path = entry::path(&contents.entries, node, &path);
+            let is_folder = contents.entries[node].is_folder();
+            let removed = if is_folder {
+                std::fs::remove_dir_all(&entry_path)
+            } else {
+                std::fs::remove_file(&entry_path)
+            };
+
+            match removed {
+                // Already gone is as good as deleted.
+                Err(source) if source.kind() != io::ErrorKind::NotFound => {
+                    partly |= is_folder;
+                    let error = RemoveSnafu { path: entry_path }.into_error(source);
+                    failed.push((EntryId::new(profile, node), error));
+                }
+                _ => {
+                    contents.entries.remove(node);
+                    changed = true;
+                }
+            }
+        }
+
+        let entries = &contents.entries;
+        if contents
+            .active_save
+            .is_some_and(|save| !entries.contains(save))
+        {
+            contents.active_save = None;
+        }
+
+        if changed || partly {
+            contents.write(&path)?;
+        }
+
+        // The state just written still lists what was deleted from a folder
+        // that couldn't be deleted completely, with ids, so reading again
+        // keeps the ids of what's left.
+        if partly {
+            let _ = self.read_profile_unlocked(profile);
+        }
+
+        Ok(())
+    }
+
+    /// Makes the save its profile's active one, without loading it.
+    ///
+    /// Fails with [`Error::NotUtf8`](crate::Error::NotUtf8) if a name on the
+    /// save's path isn't valid UTF-8, since it can't be stored.
+    pub fn set_active_save(&mut self, id: EntryId) -> Result<()> {
+        let profile = id.profile();
+        let game = self.profile(profile)?.game();
+
+        self.changing(
+            |library| library.read_profile_again(profile, game),
+            |library| {
+                let path = library.profile_path(profile)?;
+                let node = find_save(library.contents(profile)?, id, &path)?;
+                library.mark_active_save(profile, node, &path)
+            },
+        )
+    }
+
+    /// Makes the save `node` its profile's active one, and writes the
+    /// profile's state. `path` is the profile's folder.
+    fn mark_active_save(&mut self, profile: ProfileId, node: NodeId, path: &Path) -> Result<()> {
+        let contents = self.contents(profile)?;
+        if let Some(name) = entry::non_utf8_name(&contents.entries, node) {
+            return NotUtf8Snafu { name }.fail();
+        }
+
+        if contents.active_save == Some(node) {
+            return Ok(());
+        }
+
+        self.ensure_writable(&path.join(STATE_FILE))?;
+
+        let contents = self.contents_mut(profile)?;
+        let previous = contents.active_save.replace(node);
+        contents
+            .write(path)
+            .inspect_err(|_| contents.active_save = previous)
+    }
+
+    /// Copies the game's save file into the profile at `at`, and returns the
+    /// new save's id. The profile is read if it wasn't.
+    ///
+    /// The save gets the name of the game's save file, or, if something in
+    /// the folder has that name, the first free number before the last
+    /// extension, like `ER0000 (2).sl2`. Nothing is replaced, even if another
+    /// program creates a file meanwhile.
+    pub fn import_save(&mut self, at: Position) -> Result<EntryId> {
+        let profile = at.profile();
+        let game = self.profile(profile)?.game();
+
+        self.changing(
+            |library| library.read_profile_again(profile, game),
+            |library| {
+                let save_file = library.save_file_path(game)?;
+                let Some(name) = save_file.file_name().and_then(OsStr::to_str) else {
+                    let reason = InvalidSaveFilePathReason::NoFileName;
+                    return InvalidSaveFilePathSnafu {
+                        path: save_file,
+                        reason,
+                    }
+                    .fail();
+                };
+                validate_name(name)?;
+
+                let path = library.profile_path(profile)?;
+                let place = find_place(library.contents(profile)?, &path, at)?;
+                library.ensure_writable(&path.join(STATE_FILE))?;
+
+                let contents = library.contents_mut(profile)?;
+                let entries = &mut contents.entries;
+                let parent = place.parent(entries);
+                let folder = entry::path(entries, parent, &path);
+
+                let copy_failed = |error| {
+                    let (from, to) = (&save_file, folder.join(name));
+                    CopySnafu { from, to }.into_error(error)
+                };
+                let temp = fs::stage_copy(&save_file, &folder).map_err(copy_failed)?;
+                let name = fs::persist_under_free_name(temp, &folder, fs::numbered_names(name))
+                    .map_err(copy_failed)?;
+
+                let node = entries.append_value(parent, Entry::new(name.into(), false));
+                place.put(entries, node);
+                contents.write(&path)?;
+
+                Ok(EntryId::new(profile, node))
+            },
+        )
+    }
+
+    /// Replaces the save's contents with the game's save file. The save keeps
+    /// its id, and stays active if it was.
+    ///
+    /// The save is replaced as a whole: if copying fails, even in a crash, it
+    /// stays as it was.
+    pub fn replace_save(&mut self, id: EntryId) -> Result<()> {
+        let profile = id.profile();
+        let game = self.profile(profile)?.game();
+
+        let save = self.changing(
+            |library| library.read_profile_again(profile, game),
+            |library| {
+                let path = library.profile_path(profile)?;
+                let contents = library.contents(profile)?;
+                let node = find_save(contents, id, &path)?;
+                let save_file = library.save_file_path(game)?;
+
+                let target = entry::path(&contents.entries, node, &path);
+                let folder = target.parent().expect("a save is in a folder");
+                let copy_failed = |error| {
+                    let (from, to) = (&save_file, &target);
+                    CopySnafu { from, to }.into_error(error)
+                };
+                let temp = fs::stage_copy(&save_file, folder).map_err(copy_failed)?;
+                fs::persist(temp, &target).map_err(copy_failed)?;
+
+                Ok(change::entry_ref(&contents.entries, profile, node))
+            },
+        )?;
+
+        self.changes.push(Change::SaveReplaced { save });
+        Ok(())
+    }
+
+    /// Copies the save to its game's save file and, if `mark_active`, makes it
+    /// its profile's active save. Then records the load in the state
+    /// directory, so other processes can tell; see
+    /// [`Change::SaveLoaded`](crate::Change::SaveLoaded).
+    ///
+    /// The game's save file is written in place, so it stays the same file
+    /// for the game. If writing it fails, it may be left incomplete, and the
+    /// method fails with [`Error::Load`](crate::Error::Load); loading again
+    /// fixes it. The game's save file path is checked again first: it can't
+    /// be inside the state directory, even through symbolic links made since
+    /// it was set.
+    ///
+    /// If the save is loaded but can't be made active, because its profile's
+    /// state file has a problem or a name on its path isn't valid UTF-8, the
+    /// method fails with
+    /// [`Error::LoadNotRecorded`](crate::Error::LoadNotRecorded).
+    pub fn load(&mut self, id: EntryId, mark_active: bool) -> Result<()> {
+        let profile = id.profile();
+        let game = self.profile(profile)?.game();
+
+        let (save, marked) = self.changing(
+            |library| library.read_profile_again(profile, game),
+            |library| {
+                let path = library.profile_path(profile)?;
+                let contents = library.contents(profile)?;
+                let node = find_save(contents, id, &path)?;
+                let save_file = library.save_file_path(game)?;
+                ensure_outside_state_dir(&save_file, &library.path)?;
+
+                let source = entry::path(&contents.entries, node, &path);
+                std::fs::copy(&source, &save_file).context(LoadSnafu { path: &save_file })?;
+
+                let marked = if mark_active {
+                    (library.mark_active_save(profile, node, &path)).context(LoadNotRecordedSnafu)
+                } else {
+                    Ok(())
+                };
+                library.record_load(profile, node);
+
+                let entries = &library.contents(profile)?.entries;
+                Ok((change::entry_ref(entries, profile, node), marked))
+            },
+        )?;
+
+        self.changes.push(Change::SaveLoaded { save });
+        marked
+    }
+
+    /// Returns the path of the game's save file, failing if none is set.
+    fn save_file_path(&self, id: GameId) -> Result<PathBuf> {
+        let game = self.game(id)?;
+        let path = game
+            .save_file_path()
+            .context(NoSaveFilePathSnafu { game: game.name() })?;
+
+        Ok(path.to_owned())
+    }
+
+    /// Writes the load record for the save `node` of the profile, unless a
+    /// name it holds isn't valid UTF-8.
+    fn record_load(&self, profile: ProfileId, node: NodeId) {
+        let Ok(profile) = self.profile(profile) else {
+            return;
+        };
+        let Ok(game) = self.game(profile.game()) else {
+            return;
+        };
+        let entries = &(profile.contents())
+            .expect("a save was loaded from the profile")
+            .entries;
+
+        if let (Some(game), Some(profile), Some(save)) = (
+            game.name().to_str(),
+            profile.name().to_str(),
+            entry::relative_path(entries, node),
+        ) {
+            let id = entries[node].stored_id();
+            format::record_load(
+                &self.path,
+                &LoadedSave {
+                    game,
+                    profile,
+                    save: &save,
+                    id,
+                },
+            );
+        }
+    }
+
     /// Runs `read` while holding the lock for reading, and records the changes
     /// it makes.
     fn reading(&mut self, read: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
@@ -608,16 +1109,18 @@ impl SaveLibrary {
     }
 
     fn read_profile_unlocked(&mut self, id: ProfileId) -> Result<()> {
-        let (game_path, profile) = (self.games.iter_mut())
+        // Builds the profile's folder while finding it: the folder can't be
+        // looked up while the profile is borrowed to be read.
+        let (path, profile) = (self.games.iter_mut())
             .find_map(|game| {
-                let path = self.path.join(game.name());
-                game.find_profile_mut(id).map(|profile| (path, profile))
+                let game_path = self.path.join(game.name());
+                let profile = game.find_profile_mut(id)?;
+                Some((game_path.join(profile.name()), profile))
             })
             .context(StaleIdSnafu {
                 kind: IdKind::Profile,
             })?;
 
-        let path = game_path.join(profile.name());
         let problem = profile.read(&path)?;
         self.set_problem(&path.join(STATE_FILE), problem);
 
@@ -629,6 +1132,40 @@ impl SaveLibrary {
     fn read_game_again(&mut self, id: GameId) -> Result<()> {
         self.read_games_unlocked()?;
         self.read_game_unlocked(id)
+    }
+
+    /// Lists the games again, then reads the game `game` and its profile `id`
+    /// again, for an operation on the profile's entries.
+    fn read_profile_again(&mut self, id: ProfileId, game: GameId) -> Result<()> {
+        self.read_game_again(game)?;
+        self.read_profile_unlocked(id)
+    }
+
+    fn profile_mut(&mut self, id: ProfileId) -> Result<&mut Profile> {
+        (self.games.iter_mut())
+            .find_map(|game| game.find_profile_mut(id))
+            .context(StaleIdSnafu {
+                kind: IdKind::Profile,
+            })
+    }
+
+    /// Returns the profile's folder.
+    fn profile_path(&self, id: ProfileId) -> Result<PathBuf> {
+        let profile = self.profile(id)?;
+        let game = self.game(profile.game())?;
+
+        Ok(self.path.join(game.name()).join(profile.name()))
+    }
+
+    /// Returns the entries of a profile an operation read again.
+    fn contents(&self, id: ProfileId) -> Result<&ProfileContents> {
+        let profile = self.profile(id)?;
+        Ok((profile.contents()).expect("the operation read the profile"))
+    }
+
+    fn contents_mut(&mut self, id: ProfileId) -> Result<&mut ProfileContents> {
+        let profile = self.profile_mut(id)?;
+        Ok((profile.contents_mut()).expect("the operation read the profile"))
     }
 
     /// Writes the state directory's state to its state file.
@@ -701,6 +1238,106 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
         io::ErrorKind::AlreadyExists => NameTakenSnafu { path: to }.build(),
         _ => RenameSnafu { from, to }.into_error(source),
     })
+}
+
+/// Returns `ids` without repeats, in their order.
+fn unique(ids: impl IntoIterator<Item = EntryId>) -> Vec<EntryId> {
+    let mut seen = HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
+}
+
+/// Returns the node of the entry `id` in a profile's `contents`, failing if
+/// the entry is gone.
+fn find_entry(contents: &ProfileContents, id: EntryId) -> Result<NodeId> {
+    let node = id.node();
+    let entries = &contents.entries;
+    ensure!(
+        entries.contains(node) && entries.root() != Some(node),
+        StaleIdSnafu {
+            kind: IdKind::Entry
+        }
+    );
+
+    Ok(node)
+}
+
+/// Returns the node of the save `id` in a profile's `contents`, failing if
+/// it's gone or is a folder. `path` is the profile's folder.
+fn find_save(contents: &ProfileContents, id: EntryId, path: &Path) -> Result<NodeId> {
+    let node = find_entry(contents, id)?;
+    let entries = &contents.entries;
+    ensure!(
+        entries[node].is_file(),
+        NotASaveSnafu {
+            path: entry::path(entries, node, path)
+        }
+    );
+
+    Ok(node)
+}
+
+/// Finds `at` in a profile's `contents`, failing if the entry it names is
+/// gone, or if it names a save as a folder. `path` is the profile's folder.
+fn find_place(contents: &ProfileContents, path: &Path, at: Position) -> Result<Place> {
+    let entries = &contents.entries;
+    let folder = |parent| -> Result<NodeId> {
+        let Parent::Folder(id) = parent else {
+            return Ok(entries.root().expect("a profile's tree has a root"));
+        };
+
+        let node = find_entry(contents, id)?;
+        ensure!(
+            entries[node].is_folder(),
+            NotAFolderSnafu {
+                path: entry::path(entries, node, path)
+            }
+        );
+
+        Ok(node)
+    };
+
+    Ok(match at {
+        Position::First(parent) => Place::First(folder(parent)?),
+        Position::Last(parent) => Place::Last(folder(parent)?),
+        Position::Before(id) => Place::Before(find_entry(contents, id)?),
+        Position::After(id) => Place::After(find_entry(contents, id)?),
+    })
+}
+
+/// Returns the nodes of the entries `ids` in a profile's `contents`, in the
+/// profile's order, leaving out the entries inside a folder that's also
+/// among them. Adds the ids of the entries that are gone to `failed`.
+fn select_entries(
+    contents: &ProfileContents,
+    ids: impl IntoIterator<Item = EntryId>,
+    failed: &mut Vec<(EntryId, Error)>,
+) -> Vec<NodeId> {
+    let mut nodes = HashSet::new();
+    for id in ids {
+        match find_entry(contents, id) {
+            Ok(node) => {
+                nodes.insert(node);
+            }
+            Err(error) => failed.push((id, error)),
+        }
+    }
+
+    let entries = &contents.entries;
+    (entries.iter_ids())
+        .filter(|node| nodes.contains(node))
+        .filter(|node| {
+            !entries
+                .ancestors(*node)
+                .any(|folder| nodes.contains(&folder))
+        })
+        .collect()
+}
+
+/// Returns the result of an operation on several entries: an error listing
+/// the entries that `failed`, if any.
+fn entries_failed(failed: Vec<(EntryId, Error)>) -> Result<()> {
+    ensure!(failed.is_empty(), EntriesFailedSnafu { failed });
+    Ok(())
 }
 
 /// Returns the state directory bawa uses unless told otherwise, or `None` if

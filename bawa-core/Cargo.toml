@@ -16,7 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
 tempfile.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v7"] }
 
 # For renaming without replacing the target (`fs::rename_no_replace`).
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]

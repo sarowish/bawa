@@ -1,4 +1,4 @@
-//! The format of the `.state.json` files.
+//! The format of the `.state.json` files and of the load record.
 //!
 //! The state directory, each game folder and each profile folder hold one
 //! state file. Every file starts with its format version:
@@ -22,16 +22,53 @@
 //!
 //! Names are stored as UTF-8 strings, and paths inside a profile are joined
 //! with `/` on every system.
+//!
+//! A profile's state lists its entries down to [`LISTED_DEPTH`] nested
+//! folders, counting top-level entries as depth 1. Deeper entries aren't
+//! listed, and come after the listed ones when the profile is read. JSON
+//! readers limit how deeply a file may nest, serde_json to 128 levels, and
+//! each listed folder takes two of them: its object and its `entries` array.
+//! The listing stops well before that to leave room for the entries' metadata
+//! and unknown fields. Writers refuse to write a file nested more deeply than
+//! serde_json reads.
+//!
+//! # The load record
+//!
+//! Each time a save is loaded, `.last-load.json` in the state directory is
+//! replaced with a record of it, so other processes can tell:
+//!
+//! ```json
+//! {
+//!   "version": { "major": 1, "minor": 0 },
+//!   "sequence": 42,
+//!   "game": "Elden Ring",
+//!   "profile": "main",
+//!   "save": "bosses/before margit.sl2",
+//!   "id": "01939d5e-7c1a-7e2b-9f00-3b5c2d9e8a41"
+//! }
+//! ```
+//!
+//! `sequence` is the previous record's plus one, or 1 if there was none or it
+//! couldn't be read. It changes with every load, even of the same save, and
+//! readers only compare it for inequality. `save` is the save's path in its
+//! profile, and `id` the id stored for it, left out if there's none. A load
+//! whose game, profile or save path isn't valid UTF-8 writes no record.
+//!
+//! Each load replaces the whole record, so fields a writer doesn't know
+//! aren't kept, and a field added later must be optional. The record is a
+//! hint: writers don't wait for it to reach the disk, and a record that can't
+//! be read or written is ignored.
 
 use crate::{
     error::{
-        ParseStateFileSnafu, Problem, ProblemKind, ReadStateFileSnafu, Result, WriteStateFileSnafu,
+        ParseStateFileSnafu, Problem, ProblemKind, ReadStateFileSnafu, Result, StateTooDeepSnafu,
+        WriteStateFileSnafu,
     },
     fs,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned, de::IgnoredAny};
 use serde_json::{Map, Value};
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 use std::{io, path::Path, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
@@ -44,6 +81,10 @@ pub(crate) const MAJOR: u32 = 1;
 /// The newest minor version of [`MAJOR`] this crate knows, which it writes
 /// whatever minor version it read.
 pub(crate) const MINOR: u32 = 0;
+
+/// How many folders deep a profile's state lists entries, as described in
+/// the [module docs](self).
+pub(crate) const LISTED_DEPTH: usize = 32;
 
 /// The fields of a state file, or of an entry in one, that this crate
 /// doesn't know. They're written back unchanged.
@@ -78,22 +119,36 @@ pub(crate) struct GameState {
 }
 
 /// The state file in a profile's folder.
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub(crate) struct ProfileState {
+    #[serde(rename = "version", skip_serializing)]
+    pub _version: IgnoredAny,
     /// The path of the active save, relative to the profile's folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_save: Option<String>,
     /// The order of the profile's top-level entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub entries: Option<Vec<EntryState>>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// An entry listed in a profile's state file, which gives its place among
 /// its siblings.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct EntryState {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
-    /// The order of a folder's entries.
+    /// Data other apps keep about the entry.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+    /// The order of a folder's entries. Left out for files and for folders
+    /// with no entries listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub entries: Option<Vec<EntryState>>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// What reading a state file found.
@@ -176,12 +231,31 @@ pub(crate) fn read_or_problem<T: DeserializeOwned>(path: PathBuf) -> (Option<T>,
 /// Must not be called for a file with a problem: writing one that couldn't be
 /// read would lose what couldn't be read, and writing one with a newer major
 /// version would lose what this crate doesn't know.
+///
+/// Fails with [`Error::StateTooDeep`](crate::Error::StateTooDeep), writing
+/// nothing, if the file would nest too deeply to be read back.
 pub(crate) fn write<T: Serialize>(path: &Path, state: &T) -> Result<()> {
+    let bytes = stamped(state);
+
+    // The bytes are valid JSON, so parsing them only fails where serde_json's
+    // nesting limit stops it, as it would stop `read`. They're parsed into a
+    // `Value`, since serde_json skips an `IgnoredAny` without counting how
+    // deeply it nests.
+    ensure!(
+        serde_json::from_slice::<Value>(&bytes).is_ok(),
+        StateTooDeepSnafu { path }
+    );
+
+    fs::write_atomic(path, &bytes).context(WriteStateFileSnafu { path })
+}
+
+/// Returns `fields` as JSON, after the newest version this crate knows.
+fn stamped<T: Serialize>(fields: &T) -> Vec<u8> {
     #[derive(Serialize)]
     struct Stamped<'a, T> {
         version: Version,
         #[serde(flatten)]
-        state: &'a T,
+        fields: &'a T,
     }
 
     #[derive(Serialize)]
@@ -195,15 +269,62 @@ pub(crate) fn write<T: Serialize>(path: &Path, state: &T) -> Result<()> {
             major: MAJOR,
             minor: MINOR,
         },
-        state,
+        fields,
     };
 
-    // Every field is a string, an id or JSON already, and maps have string
-    // keys, so this can't fail.
-    let mut bytes = serde_json::to_vec_pretty(&stamped).expect("state is valid JSON");
+    // Every field is a number, a string, an id or JSON already, and maps have
+    // string keys, so this can't fail.
+    let mut bytes = serde_json::to_vec_pretty(&stamped).expect("fields are valid JSON");
     bytes.push(b'\n');
 
-    fs::write_atomic(path, &bytes).context(WriteStateFileSnafu { path })
+    bytes
+}
+
+/// The name of the load record, in the state directory.
+pub(crate) const LOAD_RECORD: &str = ".last-load.json";
+
+/// A save that was loaded, for the load record. The names and the path are
+/// those described in the [module docs](self).
+pub(crate) struct LoadedSave<'a> {
+    pub game: &'a str,
+    pub profile: &'a str,
+    pub save: &'a str,
+    pub id: Option<Uuid>,
+}
+
+/// Replaces the load record of the state directory at `state_dir` with one
+/// for `loaded`. Failures are ignored: the record is only a hint.
+pub(crate) fn record_load(state_dir: &Path, loaded: &LoadedSave<'_>) {
+    #[derive(Deserialize)]
+    struct Previous {
+        sequence: u64,
+    }
+
+    #[derive(Serialize)]
+    struct Record<'a> {
+        sequence: u64,
+        game: &'a str,
+        profile: &'a str,
+        save: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<Uuid>,
+    }
+
+    let path = state_dir.join(LOAD_RECORD);
+    let previous = (std::fs::read(&path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Previous>(&bytes).ok())
+        .map_or(0, |previous| previous.sequence);
+
+    let record = Record {
+        // Readers only check that it changed, so wrapping around is fine.
+        sequence: previous.wrapping_add(1),
+        game: loaded.game,
+        profile: loaded.profile,
+        save: loaded.save,
+        id: loaded.id,
+    };
+
+    let _ = fs::write_unsynced(&path, &stamped(&record));
 }
 
 #[cfg(test)]

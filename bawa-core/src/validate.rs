@@ -83,14 +83,23 @@ pub(crate) fn validate_save_file_path(path: &Path, state_dir: &Path) -> Result<(
         return fail(InvalidSaveFilePathReason::NoFileName);
     }
 
-    // Symbolic links and `..` can't hide that the file is in the state
-    // directory, unless they're created after this check.
-    if real_path(path).starts_with(real_path(state_dir)) {
-        return fail(InvalidSaveFilePathReason::InsideStateDir);
-    }
+    ensure_outside_state_dir(path, state_dir)?;
 
     if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
         return fail(InvalidSaveFilePathReason::Folder);
+    }
+
+    Ok(())
+}
+
+/// Checks that the save file path `path` isn't inside the state directory at
+/// `state_dir`, where loading a save would overwrite part of the library.
+/// Symbolic links and `..` can't hide it, unless they're created after the
+/// check.
+pub(crate) fn ensure_outside_state_dir(path: &Path, state_dir: &Path) -> Result<()> {
+    if real_path(path).starts_with(real_path(state_dir)) {
+        let reason = InvalidSaveFilePathReason::InsideStateDir;
+        return InvalidSaveFilePathSnafu { path, reason }.fail();
     }
 
     Ok(())

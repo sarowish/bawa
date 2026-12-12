@@ -1,3 +1,4 @@
+use crate::id::EntryId;
 use snafu::Snafu;
 use std::{ffi::OsString, fmt, io, path::PathBuf, sync::Arc};
 
@@ -55,6 +56,12 @@ pub enum Error {
     #[snafu(display("couldn't write the state file {}", path.display()))]
     WriteStateFile { path: PathBuf, source: io::Error },
 
+    /// The state file would nest more deeply than JSON readers accept, most
+    /// likely because of the metadata or unknown fields of an entry in a
+    /// deeply nested folder. The state file was left as it was.
+    #[snafu(display("the state file {} would nest too deeply to be read", path.display()))]
+    StateTooDeep { path: PathBuf },
+
     /// The operation would write a state file with a problem, listed by
     /// [`SaveLibrary::problems`](crate::SaveLibrary::problems). Nothing was
     /// changed.
@@ -80,6 +87,60 @@ pub enum Error {
 
     #[snafu(display("couldn't remove {}", path.display()))]
     Remove { path: PathBuf, source: io::Error },
+
+    /// The entry was given as a folder to put entries in, but it's a save.
+    #[snafu(display("{} isn't a folder", path.display()))]
+    NotAFolder { path: PathBuf },
+
+    /// The entry was given as a save, but it's a folder.
+    #[snafu(display("{} isn't a save", path.display()))]
+    NotASave { path: PathBuf },
+
+    /// The folder was to be moved into itself, or into a folder inside it.
+    #[snafu(display("{} can't be moved into itself", path.display()))]
+    MoveIntoItself { path: PathBuf },
+
+    /// The entry is in another profile than where it was to be moved.
+    #[snafu(display("moving entries between profiles isn't supported yet"))]
+    OtherProfile,
+
+    /// Some of the entries an operation was given failed, each for its own
+    /// reason; the others were changed.
+    #[snafu(display(
+        "couldn't change {} {}",
+        failed.len(),
+        if failed.len() == 1 { "entry" } else { "entries" },
+    ))]
+    EntriesFailed { failed: Vec<(EntryId, Error)> },
+
+    /// The operation needs the game's save file, but no path is set for it.
+    #[snafu(display("no save file path is set for the game {}", game.display()))]
+    NoSaveFilePath { game: OsString },
+
+    /// Copying a save into the state directory, or over a save in it. The
+    /// save that was there, if any, is unchanged.
+    #[snafu(display("couldn't copy {} to {}", from.display(), to.display()))]
+    Copy {
+        from: PathBuf,
+        to: PathBuf,
+        source: io::Error,
+    },
+
+    /// Copying a save to the game's save file at `path`, which may be left
+    /// incomplete. Loading again fixes it.
+    #[snafu(display(
+        "couldn't write the game's save file {}, which may be incomplete; loading again fixes it",
+        path.display()
+    ))]
+    Load { path: PathBuf, source: io::Error },
+
+    /// The save was loaded, but couldn't be made active, for the reason in
+    /// `source`.
+    #[snafu(display("the save was loaded, but couldn't be made active"))]
+    LoadNotRecorded {
+        #[snafu(source(from(Error, Box::new)))]
+        source: Box<Error>,
+    },
 
     #[snafu(display("{name:?} can't be used as a name: {reason}"))]
     InvalidName {

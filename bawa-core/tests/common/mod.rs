@@ -5,7 +5,7 @@
     reason = "each test file is its own crate, which uses only some of these"
 )]
 
-use bawa_core::{Change, Entries, Parent, ProfileId, SaveLibrary};
+use bawa_core::{Change, Entries, EntryId, Parent, ProfileId, SaveLibrary};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tempfile::TempDir;
@@ -169,6 +169,8 @@ pub fn describe(change: &Change, root: &Path) -> String {
             Some(save) => format!("active save {}", path(&save.relative_path)),
             None => "no active save".to_owned(),
         },
+        Change::SaveLoaded { save } => format!("save loaded {}", path(&save.relative_path)),
+        Change::SaveReplaced { save } => format!("save replaced {}", path(&save.relative_path)),
         Change::ProblemFound(problem) => {
             format!(
                 "problem found {}",
@@ -193,5 +195,20 @@ fn path(path: &Option<String>) -> &str {
 pub fn drain(library: &mut SaveLibrary, root: &Path) -> Vec<String> {
     (library.drain_changes())
         .map(|change| describe(&change, root))
+        .collect()
+}
+
+/// Returns the entry at `path` in the profile, relative to its folder.
+pub fn entry(library: &SaveLibrary, profile: ProfileId, path: &str) -> EntryId {
+    let entries = library.entries(profile).unwrap();
+    entries.entry_by_path(path).unwrap()
+}
+
+/// Returns the paths of the profile's entries, relative to its folder, in
+/// order, each folder followed by its entries.
+pub fn listing(library: &SaveLibrary, profile: ProfileId) -> Vec<String> {
+    let entries = library.entries(profile).unwrap();
+    (entries.walk(|_| true))
+        .map(|item| entries.relative_path(item.id).unwrap())
         .collect()
 }

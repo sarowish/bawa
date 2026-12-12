@@ -247,6 +247,8 @@ pub struct Profile {
 pub(crate) struct ProfileContents {
     pub entries: Tree<Entry>,
     pub active_save: Option<NodeId>,
+    /// The fields of the profile's state file that this crate doesn't know.
+    pub unknown: Unknown,
 }
 
 impl Profile {
@@ -265,6 +267,7 @@ impl Profile {
             contents: Some(ProfileContents {
                 entries: entry::empty_tree(),
                 active_save: None,
+                unknown: Unknown::new(),
             }),
             ..Self::new(name, game)
         }
@@ -293,6 +296,10 @@ impl Profile {
         self.contents.as_ref()
     }
 
+    pub(crate) fn contents_mut(&mut self) -> Option<&mut ProfileContents> {
+        self.contents.as_mut()
+    }
+
     /// Reads the profile's state and entries, or reads them again. `path` is
     /// the profile's folder.
     ///
@@ -308,6 +315,8 @@ impl Profile {
         let ProfileState {
             active_save,
             entries: listed,
+            unknown,
+            ..
         } = state.unwrap_or_default();
 
         let fresh = entry::read_tree(path, listed.unwrap_or_default())?;
@@ -324,8 +333,110 @@ impl Profile {
         self.contents = Some(ProfileContents {
             entries,
             active_save,
+            unknown,
         });
 
         Ok(problem)
+    }
+}
+
+impl ProfileContents {
+    /// Writes the profile's state to its state file. `path` is the profile's
+    /// folder.
+    ///
+    /// Entries are listed in their places, with an id: entries that had none
+    /// get one, kept for them from now on. Some entries can't be listed; see
+    /// [`entry::to_states`].
+    pub(crate) fn write(&mut self, path: &Path) -> Result<()> {
+        let entries = entry::to_states(&mut self.entries);
+        let active_save =
+            (self.active_save).and_then(|node| entry::relative_path(&self.entries, node));
+
+        let state = ProfileState {
+            active_save,
+            entries: (!entries.is_empty()).then_some(entries),
+            unknown: self.unknown.clone(),
+            ..ProfileState::default()
+        };
+
+        format::write(&path.join(STATE_FILE), &state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Profile;
+    use crate::{
+        format::{MINOR, STATE_FILE},
+        id::GameId,
+    };
+    use serde_json::{Value, json};
+    use std::{fs, path::Path};
+    use tempfile::TempDir;
+    use uuid::Uuid;
+
+    fn read_state(folder: &Path) -> Value {
+        serde_json::from_slice(&fs::read(folder.join(STATE_FILE)).unwrap()).unwrap()
+    }
+
+    /// Reads the profile in the folder at `path`, then writes its state.
+    fn read_and_write(path: &Path) {
+        let mut profile = Profile::new("profile".into(), GameId::new());
+        profile.read(path).unwrap();
+        profile.contents_mut().unwrap().write(path).unwrap();
+    }
+
+    #[test]
+    fn writing_keeps_unknown_fields_and_stamps_this_version() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        fs::create_dir(path.join("f")).unwrap();
+        fs::write(path.join("f/x"), "").unwrap();
+        fs::write(path.join("a"), "").unwrap();
+
+        let [f, x, a] = [1, 2, 3].map(|n| Uuid::from_u128(n).to_string());
+        let state = json!({
+            "version": { "major": 1, "minor": MINOR + 1 },
+            "active_save": "f/x",
+            "added_later": [1, 2],
+            "entries": [
+                {
+                    "name": "f",
+                    "id": f,
+                    "metadata": { "app.runs": 3 },
+                    "entries": [{ "name": "x", "id": x, "note": "kept" }],
+                },
+                { "name": "a", "id": a },
+            ],
+        });
+        fs::write(path.join(STATE_FILE), state.to_string()).unwrap();
+
+        read_and_write(path);
+
+        let mut expected = state;
+        expected["version"]["minor"] = json!(MINOR);
+        assert_eq!(read_state(path), expected);
+    }
+
+    #[test]
+    fn entries_without_an_id_get_one_that_stays() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        fs::create_dir(path.join("f")).unwrap();
+        fs::write(path.join("f/x"), "").unwrap();
+        fs::write(path.join("a"), "").unwrap();
+
+        let mut profile = Profile::new("profile".into(), GameId::new());
+        profile.read(path).unwrap();
+        profile.contents_mut().unwrap().write(path).unwrap();
+        let first = read_state(path);
+
+        let entries = &first["entries"];
+        let ids = [&entries[0], &entries[1], &entries[1]["entries"][0]]
+            .map(|entry| entry["id"].as_str().unwrap().parse::<Uuid>().unwrap());
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+
+        profile.contents_mut().unwrap().write(path).unwrap();
+        assert_eq!(read_state(path), first);
     }
 }
