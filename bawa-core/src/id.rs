@@ -23,11 +23,24 @@ impl GameId {
 /// Identifies a profile of a library. Profile ids follow the same rules as
 /// [`GameId`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ProfileId(NonZeroU64);
+pub struct ProfileId {
+    /// Profiles never move to another game, so a profile's id can hold its
+    /// game's id, which finds the profile without searching every game.
+    game: GameId,
+    value: NonZeroU64,
+}
 
 impl ProfileId {
-    pub(crate) fn new() -> Self {
-        Self(next())
+    pub(crate) fn new(game: GameId) -> Self {
+        Self {
+            game,
+            value: next(),
+        }
+    }
+
+    /// Returns the game the profile belongs to.
+    pub(crate) fn game(self) -> GameId {
+        self.game
     }
 }
 

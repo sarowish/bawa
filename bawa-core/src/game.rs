@@ -71,6 +71,10 @@ impl Game {
             .find(|profile| profile.name == name.as_ref())
     }
 
+    pub(crate) fn find_profile(&self, id: ProfileId) -> Option<&Profile> {
+        self.profiles()?.find(|profile| profile.id == id)
+    }
+
     pub(crate) fn find_profile_mut(&mut self, id: ProfileId) -> Option<&mut Profile> {
         (self.contents.as_mut()?.profiles.iter_mut()).find(|profile| profile.id == id)
     }
@@ -236,8 +240,8 @@ pub(crate) fn keep_by_name<T>(
 /// of them, called entries.
 #[derive(Debug)]
 pub struct Profile {
+    /// Also holds the id of the profile's game.
     id: ProfileId,
-    game: GameId,
     name: OsString,
     /// `None` until the profile is read.
     contents: Option<ProfileContents>,
@@ -254,8 +258,7 @@ pub(crate) struct ProfileContents {
 impl Profile {
     fn new(name: OsString, game: GameId) -> Self {
         Self {
-            id: ProfileId::new(),
-            game,
+            id: ProfileId::new(game),
             name,
             contents: None,
         }
@@ -279,7 +282,7 @@ impl Profile {
 
     /// The game the profile belongs to.
     pub fn game(&self) -> GameId {
-        self.game
+        self.id.game()
     }
 
     /// The name of the profile's folder.

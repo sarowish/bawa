@@ -128,10 +128,14 @@ impl SaveLibrary {
     /// Returns the profile with the given id. Only games that were read have
     /// profiles.
     pub fn profile(&self, id: ProfileId) -> Result<&Profile> {
+        find_profile(self.profile_game(id)?, id)
+    }
+
+    /// Returns the game of the profile `id`, failing as if the profile were
+    /// gone if the game is.
+    fn profile_game(&self, id: ProfileId) -> Result<&Game> {
         (self.games.iter())
-            .filter_map(Game::profiles)
-            .flatten()
-            .find(|profile| profile.id() == id)
+            .find(|game| game.id() == id.game())
             .context(StaleIdSnafu {
                 kind: IdKind::Profile,
             })
@@ -139,11 +143,11 @@ impl SaveLibrary {
 
     /// Returns the entries of a profile that was read.
     pub fn entries(&self, id: ProfileId) -> Result<Entries<'_>> {
-        let profile = self.profile(id)?;
+        let game = self.profile_game(id)?;
+        let profile = find_profile(game, id)?;
         let contents = profile.contents().context(NotReadSnafu {
             profile: profile.name(),
         })?;
-        let game = self.game(profile.game())?;
 
         let path = self.path.join(game.name()).join(profile.name());
         Ok(Entries::new(path, profile, contents))
@@ -1109,17 +1113,18 @@ impl SaveLibrary {
     }
 
     fn read_profile_unlocked(&mut self, id: ProfileId) -> Result<()> {
+        let stale = || StaleIdSnafu {
+            kind: IdKind::Profile,
+        };
+
         // Builds the profile's folder while finding it: the folder can't be
         // looked up while the profile is borrowed to be read.
-        let (path, profile) = (self.games.iter_mut())
-            .find_map(|game| {
-                let game_path = self.path.join(game.name());
-                let profile = game.find_profile_mut(id)?;
-                Some((game_path.join(profile.name()), profile))
-            })
-            .context(StaleIdSnafu {
-                kind: IdKind::Profile,
-            })?;
+        let game = (self.games.iter_mut())
+            .find(|game| game.id() == id.game())
+            .context(stale())?;
+        let mut path = self.path.join(game.name());
+        let profile = game.find_profile_mut(id).context(stale())?;
+        path.push(profile.name());
 
         let problem = profile.read(&path)?;
         self.set_problem(&path.join(STATE_FILE), problem);
@@ -1143,7 +1148,8 @@ impl SaveLibrary {
 
     fn profile_mut(&mut self, id: ProfileId) -> Result<&mut Profile> {
         (self.games.iter_mut())
-            .find_map(|game| game.find_profile_mut(id))
+            .find(|game| game.id() == id.game())
+            .and_then(|game| game.find_profile_mut(id))
             .context(StaleIdSnafu {
                 kind: IdKind::Profile,
             })
@@ -1151,8 +1157,8 @@ impl SaveLibrary {
 
     /// Returns the profile's folder.
     fn profile_path(&self, id: ProfileId) -> Result<PathBuf> {
-        let profile = self.profile(id)?;
-        let game = self.game(profile.game())?;
+        let game = self.profile_game(id)?;
+        let profile = find_profile(game, id)?;
 
         Ok(self.path.join(game.name()).join(profile.name()))
     }
@@ -1237,6 +1243,14 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
     fs::rename_no_replace(from, to).map_err(|source| match source.kind() {
         io::ErrorKind::AlreadyExists => NameTakenSnafu { path: to }.build(),
         _ => RenameSnafu { from, to }.into_error(source),
+    })
+}
+
+/// Returns the profile `id` of its `game`, failing if it's gone or the game
+/// wasn't read.
+fn find_profile(game: &Game, id: ProfileId) -> Result<&Profile> {
+    game.find_profile(id).context(StaleIdSnafu {
+        kind: IdKind::Profile,
     })
 }
 
