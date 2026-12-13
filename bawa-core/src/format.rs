@@ -135,7 +135,7 @@ pub(crate) struct ProfileState {
 
 /// An entry listed in a profile's state file, which gives its place among
 /// its siblings.
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub(crate) struct EntryState {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,6 +221,25 @@ pub(crate) fn read_or_problem<T: DeserializeOwned>(path: PathBuf) -> (Option<T>,
                 kind: ProblemKind::Unreadable(Arc::new(error)),
             }),
         ),
+    }
+}
+
+/// Leaves the entries deeper than [`LISTED_DEPTH`] out of `entries`, a
+/// profile's listing.
+pub(crate) fn limit_depth(entries: &mut Option<Vec<EntryState>>) {
+    limit_below(entries, 1);
+}
+
+/// Leaves the entries deeper than [`LISTED_DEPTH`] out of `entries`, which
+/// are `depth` folders deep.
+fn limit_below(entries: &mut Option<Vec<EntryState>>, depth: usize) {
+    if depth > LISTED_DEPTH {
+        *entries = None;
+        return;
+    }
+
+    for entry in entries.iter_mut().flatten() {
+        limit_below(&mut entry.entries, depth + 1);
     }
 }
 

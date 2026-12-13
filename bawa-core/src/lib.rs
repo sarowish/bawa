@@ -20,6 +20,7 @@ mod game;
 mod id;
 mod library;
 mod lock;
+mod patch;
 mod position;
 mod preset;
 // The tree isn't part of the public API yet. It's public, but hidden, so

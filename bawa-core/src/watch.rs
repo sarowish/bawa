@@ -1,9 +1,10 @@
 //! Watching a state directory for changes other processes make.
 //!
 //! The watcher runs on a thread of its own. It turns each batch of events
-//! into pending work, which says what to read again, and wakes the frontend,
-//! which then calls [`SaveLibrary::catch_up`](crate::SaveLibrary::catch_up) to
-//! do that work on the thread that owns the library.
+//! into pending work, which says what was renamed and what to read again,
+//! and wakes the frontend, which then calls
+//! [`SaveLibrary::catch_up`](crate::SaveLibrary::catch_up) to do that work on
+//! the thread that owns the library.
 
 use crate::{
     error::{Error, WatchSnafu},
@@ -12,12 +13,15 @@ use crate::{
 };
 use notify_debouncer_full::{
     DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache, new_debouncer,
-    notify::{self, RecommendedWatcher, RecursiveMode},
+    notify::{
+        self, EventKind, RecommendedWatcher, RecursiveMode,
+        event::{ModifyKind, RenameMode},
+    },
 };
 use snafu::IntoError;
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fmt, io, mem,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -30,9 +34,10 @@ use std::{
 /// once.
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
-/// The most games and profiles the pending work names. Past that, it asks
-/// to read everything again instead, so its memory stays bounded however
-/// far the frontend falls behind.
+/// The most games, profiles and renames the pending work names. Past that,
+/// it asks to read everything again instead, and drops the renames that
+/// don't fit, so its memory stays bounded however far the frontend falls
+/// behind.
 const MAX_PENDING: usize = 10_000;
 
 /// How many errors from the watcher the pending work keeps. A flood of them
@@ -146,6 +151,12 @@ impl Shared {
         mem::take(&mut queue.pending)
     }
 
+    /// Takes the pending renames, and leaves the rest of the work pending.
+    /// A call to `wake` for that work stays outstanding.
+    pub fn take_renames(&self) -> Vec<Rename> {
+        mem::take(&mut lock(&self.queue).pending.renames)
+    }
+
     /// Puts back work that was taken but couldn't be done. Unlike
     /// [`add`](Self::add), doesn't call `wake`: the work is done with the
     /// next work added, or by the next call to
@@ -169,7 +180,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What to read again to catch up with the changes the watcher reported.
+/// What to do to catch up with the changes the watcher reported: the renames
+/// to apply, then what to read again.
 #[derive(Debug, Default)]
 pub(crate) struct Pending {
     /// Read everything again. The other targets are left empty while it's
@@ -181,8 +193,24 @@ pub(crate) struct Pending {
     pub games: BTreeSet<OsString>,
     /// Read these profiles again, by the names of their game and their own.
     pub profiles: BTreeSet<(OsString, OsString)>,
+    /// Renames to apply to the state files and the library, in the order
+    /// they happened, so what was renamed keeps its id. They're kept while
+    /// `rescan` is set.
+    pub renames: Vec<Rename>,
     /// Errors the watcher ran into, which caused a rescan.
     pub errors: Vec<Error>,
+}
+
+/// A game, a profile or an entry that was renamed or moved, as the watcher
+/// reported it: the names on its path in the state directory, before and
+/// after.
+///
+/// Both paths are at the same level: two games, two profiles, or two entries,
+/// which may be in different folders or profiles. No name on them is hidden.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Rename {
+    pub from: Vec<OsString>,
+    pub to: Vec<OsString>,
 }
 
 /// What a path in the state directory says to read again.
@@ -200,6 +228,7 @@ impl Pending {
             && !self.root
             && self.games.is_empty()
             && self.profiles.is_empty()
+            && self.renames.is_empty()
             && self.errors.is_empty()
     }
 
@@ -210,14 +239,19 @@ impl Pending {
         self.profiles.clear();
     }
 
-    /// Adds what the paths of `events`, in the state directory at `root`,
-    /// say to read again. Asks for a rescan when the games and profiles to
-    /// read would be more than `limit`.
+    /// Adds the renames in `events`, and what their paths, in the state
+    /// directory at `root`, say to read again. Asks for a rescan when the
+    /// games, profiles and renames would be more than `limit`.
     fn add_events(&mut self, root: &Path, events: &[DebouncedEvent], limit: usize) {
         for event in events {
+            // The renames that come after still count: a rescan reads
+            // everything again, but can't tell what was renamed.
             if event.need_rescan() {
                 self.set_rescan();
-                return;
+            }
+
+            if let Some(rename) = rename(root, event) {
+                self.add_rename(rename, limit);
             }
 
             // A rename has two paths, and either one may be the one that
@@ -247,7 +281,22 @@ impl Pending {
             }
         }
 
-        if self.games.len() + self.profiles.len() > limit {
+        self.check_limit(limit);
+    }
+
+    /// Adds `rename`, unless `limit` renames are pending already.
+    fn add_rename(&mut self, rename: Rename, limit: usize) {
+        if self.renames.len() < limit {
+            self.renames.push(rename);
+        }
+
+        self.check_limit(limit);
+    }
+
+    /// Asks for a rescan if the games, profiles and renames are more than
+    /// `limit`. The renames are kept, and the rescan leaves only them.
+    fn check_limit(&mut self, limit: usize) {
+        if self.games.len() + self.profiles.len() + self.renames.len() > limit {
             self.set_rescan();
         }
     }
@@ -266,7 +315,7 @@ impl Pending {
         );
     }
 
-    /// Adds the work in `other`.
+    /// Adds the work in `other`, which came after this work.
     fn merge(&mut self, other: Self, limit: usize) {
         if other.rescan {
             self.set_rescan();
@@ -280,29 +329,51 @@ impl Pending {
         for (game, profile) in other.profiles {
             self.add_target(Target::Profile(game, profile), limit);
         }
+        for rename in other.renames {
+            self.add_rename(rename, limit);
+        }
 
         let room = MAX_ERRORS.saturating_sub(self.errors.len());
         self.errors.extend(other.errors.into_iter().take(room));
     }
 }
 
+/// Returns the rename `event` reports, if it's one whose ends the library can
+/// match: a game, a profile or an entry renamed or moved to the same level.
+///
+/// Other renames only say what to read again, and what they renamed gets a
+/// new id: a hidden file renamed over a state file, a profile moved into
+/// another profile as an entry, or a rename whose other end is outside the
+/// state directory, which the watcher reports as a creation or a removal.
+fn rename(root: &Path, event: &DebouncedEvent) -> Option<Rename> {
+    let EventKind::Modify(ModifyKind::Name(RenameMode::Both)) = event.kind else {
+        return None;
+    };
+    let [from, to] = &event.paths[..] else {
+        return None;
+    };
+
+    let visible_names = |path| {
+        let names = names(root, path)?;
+        let visible = !names.is_empty() && !names.iter().any(|name| is_hidden(name));
+        visible.then(|| names.into_iter().map(OsStr::to_owned).collect::<Vec<_>>())
+    };
+    let (from, to) = (visible_names(from)?, visible_names(to)?);
+
+    // One name is a game, two a profile, and more an entry.
+    let level = |names: &[OsString]| names.len().min(3);
+    (level(&from) == level(&to)).then_some(Rename { from, to })
+}
+
 /// Returns what a change at `path` says to read again, or `None` if it
 /// changed nothing the library shows: a hidden file or folder, or something
 /// inside one.
 fn target(root: &Path, path: &Path) -> Option<Target> {
-    let Ok(relative) = path.strip_prefix(root) else {
+    let Some(names) = names(root, path) else {
         // The watcher only reports paths in the state directory, so the
         // path isn't understood. Reading everything again is always right.
         return Some(Target::Rescan);
     };
-
-    let mut names = Vec::new();
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            return Some(Target::Rescan);
-        };
-        names.push(name);
-    }
 
     // The only hidden name that counts is the state file of the state
     // directory, a game or a profile.
@@ -325,6 +396,19 @@ fn target(root: &Path, path: &Path) -> Option<Target> {
         [game, _] => Target::Game(game.to_owned()),
         [game, profile, ..] => Target::Profile(game.to_owned(), profile.to_owned()),
     })
+}
+
+/// Returns the names on `path` after the state directory at `root`, or `None`
+/// if `path` isn't in it, or holds something other than names, like `..`.
+fn names<'a>(root: &Path, path: &'a Path) -> Option<Vec<&'a OsStr>> {
+    let relative = path.strip_prefix(root).ok()?;
+
+    (relative.components())
+        .map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Turns an error of the watcher into one of this crate, keeping the
@@ -363,7 +447,11 @@ mod tests {
             event::{CreateKind, Flag, ModifyKind, RenameMode},
         },
     };
-    use std::{path::Path, time::Instant};
+    use std::{
+        ffi::{OsStr, OsString},
+        path::Path,
+        time::Instant,
+    };
 
     const ROOT: &str = "/state";
 
@@ -412,6 +500,23 @@ mod tests {
         assert_eq!(target("g/p/f/s"), Some(profile()));
     }
 
+    /// Returns the renames in `pending`, as paths joined with `/`.
+    fn renames(pending: &Pending) -> Vec<(String, String)> {
+        let path = |names: &[OsString]| {
+            (names.iter().map(|name| name.to_str().unwrap()))
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+
+        (pending.renames.iter())
+            .map(|rename| (path(&rename.from), path(&rename.to)))
+            .collect()
+    }
+
+    fn pair(from: &str, to: &str) -> (String, String) {
+        (from.to_owned(), to.to_owned())
+    }
+
     #[test]
     fn writing_a_state_file_targets_its_folder() {
         // State files are written to a hidden temporary file first, then
@@ -420,6 +525,7 @@ mod tests {
 
         assert_eq!(profiles(&pending), [("g", "p")]);
         assert!(!pending.root && pending.games.is_empty());
+        assert_eq!(renames(&pending), []);
     }
 
     #[test]
@@ -439,10 +545,21 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_targets_both_ends() {
+    fn a_rename_at_one_level_is_kept_and_targets_both_ends() {
         let pending = pending(&[renamed("g/p/s", "g/q/f/s")]);
 
+        assert_eq!(renames(&pending), [pair("g/p/s", "g/q/f/s")]);
         assert_eq!(profiles(&pending), [("g", "p"), ("g", "q")]);
+    }
+
+    #[test]
+    fn a_rename_between_levels_only_targets_both_ends() {
+        // A profile moved into another profile, where it's an entry.
+        let pending = pending(&[renamed("g/q", "g/p/q")]);
+
+        assert_eq!(renames(&pending), []);
+        assert!(pending.games.contains(OsStr::new("g")));
+        assert_eq!(profiles(&pending), [("g", "p")]);
     }
 
     #[test]
@@ -455,25 +572,41 @@ mod tests {
     }
 
     #[test]
-    fn a_rescan_replaces_the_other_targets() {
+    fn a_rescan_replaces_the_other_targets_and_keeps_renames() {
         let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
         let rescan = DebouncedEvent::new(rescan, Instant::now());
 
-        let pending = pending(&[created("g/p/s"), rescan, created("g/q/s"), created("h")]);
+        let pending = pending(&[
+            created("g/p/s"),
+            rescan,
+            created("g/q/s"),
+            created("h"),
+            renamed("g/p/a", "g/p/b"),
+        ]);
 
         assert!(pending.rescan);
         assert!(!pending.root && pending.games.is_empty() && pending.profiles.is_empty());
+        assert_eq!(renames(&pending), [pair("g/p/a", "g/p/b")]);
     }
 
     #[test]
-    fn going_over_the_limit_asks_for_a_rescan() {
+    fn going_over_the_limit_asks_for_a_rescan_and_drops_the_renames_that_do_not_fit() {
         let mut pending = Pending::default();
         let root = Path::new(ROOT);
-        pending.add_events(root, &[created("g/p/s"), created("g/q")], 2);
+        // A rename, and the profile it targets.
+        pending.add_events(root, &[renamed("g/p/a", "g/p/b")], 2);
         assert!(!pending.rescan);
 
-        pending.add_events(root, &[created("g/r/s")], 2);
+        pending.add_events(root, &[created("g/q")], 2);
         assert!(pending.rescan);
         assert!(pending.games.is_empty() && pending.profiles.is_empty());
+        assert_eq!(renames(&pending), [pair("g/p/a", "g/p/b")]);
+
+        let more = [renamed("g/p/b", "g/p/c"), renamed("g/p/c", "g/p/d")];
+        pending.add_events(root, &more, 2);
+        assert_eq!(
+            renames(&pending),
+            [pair("g/p/a", "g/p/b"), pair("g/p/b", "g/p/c")]
+        );
     }
 }

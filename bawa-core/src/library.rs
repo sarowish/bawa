@@ -14,10 +14,11 @@ use crate::{
     game::{self, Game, Profile, ProfileContents},
     id::{EntryId, GameId, ProfileId},
     lock::{Guard, LockFile},
+    patch,
     position::{Parent, Place, Position},
     tree::NodeId,
     validate::{ensure_outside_state_dir, validate_name, validate_save_file_path},
-    watch::{self, Pending, Shared, Watcher},
+    watch::{self, Pending, Rename, Shared, Watcher},
 };
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use std::{
@@ -49,6 +50,7 @@ use std::{
 /// To catch up with the changes other processes make as they happen, a
 /// frontend [`watch`](Self::watch)es the library, and calls
 /// [`catch_up`](Self::catch_up) when the watch says changes are waiting.
+/// While it watches, what other programs rename or move keeps its id.
 ///
 /// Operations, like [`create_game`](Self::create_game), first read again what
 /// they change, so they work on what other processes left, and fail with
@@ -249,7 +251,8 @@ impl SaveLibrary {
     ///
     /// Changes made before the watch started are caught up with too: `wake`
     /// is called right away, and the first `catch_up` reads again everything
-    /// that was read.
+    /// that was read. But what was renamed or moved before it started gets a
+    /// new id.
     pub fn watch(&mut self, wake: impl FnMut() + Send + 'static) -> Result<()> {
         let root = watch::canonical_root(&self.path)?;
         let watcher = watch::watch(&root, &self.shared)?;
@@ -266,29 +269,45 @@ impl SaveLibrary {
     /// again what changed, among what was read, and reports the changes like
     /// reading does. Does nothing if no changes are waiting.
     ///
-    /// Like reading, it never writes anything, so catching up never causes
-    /// more changes to catch up with.
+    /// A game, profile or entry another program renamed or moved keeps its
+    /// id, and stays active if it was, as when the library renames it. For
+    /// that, the state files that list it or name it active are updated to
+    /// its new path first. An entry moved to another profile gets a new id in
+    /// the library, but keeps what its old profile's state stored for it, and
+    /// is no longer active there. Nothing else is written, and each update is
+    /// written once, so catching up doesn't keep causing changes to catch up
+    /// with.
     ///
-    /// If something can't be read, the rest is still caught up with, and the
-    /// errors are returned together in
-    /// [`Error::CatchUpFailed`](crate::Error::CatchUpFailed). What failed is
-    /// read again when it changes next. Errors the watch ran into are
-    /// returned there too, after everything was read again in case it missed
-    /// changes. If another process keeps the state directory locked for too
-    /// long, fails with [`Error::Busy`](crate::Error::Busy) and keeps the
-    /// changes for the next call.
+    /// Some renames still give what was renamed a new id, as reading again
+    /// does: all of them on BSDs other than macOS, where the watch can't tell
+    /// where something was renamed to, and possibly an entry renamed together
+    /// with its profile or game, before the watch reported either.
+    ///
+    /// If something can't be read, or a state file can't be updated, the rest
+    /// is still caught up with, and the errors are returned together in
+    /// [`Error::CatchUpFailed`](crate::Error::CatchUpFailed). What couldn't be
+    /// read is read again when it changes next; what was renamed but couldn't
+    /// be updated gets a new id. Errors the watch ran into are returned there
+    /// too, after everything was read again in case it missed changes. If
+    /// another process keeps the state directory locked for too long, fails
+    /// with [`Error::Busy`](crate::Error::Busy) and keeps the changes for the
+    /// next call.
     pub fn catch_up(&mut self) -> Result<()> {
         let pending = self.shared.take();
         if pending.is_empty() {
             return Ok(());
         }
 
-        // Taken only once `reading` holds the state directory's lock for
-        // reading. If that lock can't be taken, the work is still here to be
-        // put back.
+        // Updating state files for renames needs the lock for changing the
+        // state directory; reading again only needs it for reading.
+        let exclusive = !pending.renames.is_empty();
+
+        // Taken only once the state directory's lock is held. If the lock
+        // can't be taken, the work is still here to be put back.
         let mut pending = Some(pending);
-        let result =
-            self.reading(|library| library.catch_up_unlocked(pending.take().expect("taken once")));
+        let result = self.locked(exclusive, |library| {
+            library.catch_up_unlocked(pending.take().expect("taken once"))
+        });
 
         if let Some(pending) = pending {
             self.shared.put_back(pending);
@@ -1070,12 +1089,22 @@ impl SaveLibrary {
     /// Runs `read` while holding the lock for reading, and records the changes
     /// it makes.
     fn reading(&mut self, read: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.locked(false, read)
+    }
+
+    /// Runs `run` while holding the lock, for changing the state directory if
+    /// `exclusive`, or else for reading it, and records the changes it makes.
+    fn locked(&mut self, exclusive: bool, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let lock = Arc::clone(&self.lock);
-        let guard = lock.lock_shared()?;
+        let guard = if exclusive {
+            lock.lock()?
+        } else {
+            lock.lock_shared()?
+        };
 
         let before = self.snapshot();
         self.note_locking(&guard);
-        let result = read(self);
+        let result = run(self);
         self.record(before);
 
         result
@@ -1083,10 +1112,14 @@ impl SaveLibrary {
 
     /// Runs an operation while holding the lock for changing the state
     /// directory, and records the changes it makes:
-    /// 1. `refresh` reads again what the operation works on, so it works on
+    /// 1. The renames the watch found are applied, as
+    ///    [`catch_up`](Self::catch_up) does, so what the operation works on
+    ///    keeps its id. Those that fail are left for `catch_up` to try again
+    ///    and report.
+    /// 2. `refresh` reads again what the operation works on, so it works on
     ///    what other processes left. The changes those processes made are
     ///    recorded first.
-    /// 2. `apply` finds what it changes, failing if it's gone, and checks that
+    /// 3. `apply` finds what it changes, failing if it's gone, and checks that
     ///    the state files it writes have no problem. Then it changes the files
     ///    and folders, the library to match, and the state files.
     fn changing<T>(
@@ -1099,6 +1132,7 @@ impl SaveLibrary {
 
         let before = self.snapshot();
         self.note_locking(&guard);
+        self.apply_pending_renames();
         let refreshed = refresh(self);
         self.record(before);
         refreshed?;
@@ -1204,19 +1238,23 @@ impl SaveLibrary {
         Ok(())
     }
 
-    /// Reads again what `pending` names, among what was read, from the top
-    /// down: a profile is looked up after its game was read again, so one
-    /// that's gone is skipped instead of failing to read.
+    /// Applies the renames in `pending`, then reads again what it names,
+    /// among what was read, from the top down: a profile is looked up after
+    /// its game was read again, so one that's gone is skipped instead of
+    /// failing to read.
     fn catch_up_unlocked(&mut self, pending: Pending) -> Result<()> {
         let Pending {
             rescan,
             root,
             games,
             profiles,
+            renames,
             errors,
         } = pending;
 
-        let mut failed = Vec::new();
+        let mut failed = (self.apply_renames(renames).into_iter())
+            .map(|(_, error)| error)
+            .collect::<Vec<_>>();
         let mut note = |result: Result<()>| failed.extend(result.err());
 
         if rescan || root {
@@ -1262,6 +1300,100 @@ impl SaveLibrary {
         } else {
             CatchUpFailedSnafu { failed }.fail()
         }
+    }
+
+    /// Applies the renames the watch found, for an operation, and puts back
+    /// those that fail.
+    fn apply_pending_renames(&mut self) {
+        let renames = self.shared.take_renames();
+        let failed = (self.apply_renames(renames).into_iter())
+            .map(|(rename, _)| rename)
+            .collect::<Vec<_>>();
+
+        if !failed.is_empty() {
+            self.shared.put_back(Pending {
+                renames: failed,
+                ..Pending::default()
+            });
+        }
+    }
+
+    /// Applies `renames` in order, so what was renamed keeps its id and stays
+    /// active. Returns the renames that failed, with their errors.
+    fn apply_renames(&mut self, renames: Vec<Rename>) -> Vec<(Rename, Error)> {
+        let mut failed = Vec::new();
+        for rename in renames {
+            if let Err(error) = self.apply_rename(&rename) {
+                failed.push((rename, error));
+            }
+        }
+
+        failed
+    }
+
+    fn apply_rename(&mut self, rename: &Rename) -> Result<()> {
+        match (&rename.from[..], &rename.to[..]) {
+            ([from], [to]) => self.game_renamed(from, to),
+            ([from_game, from], [to_game, to]) => {
+                self.profile_renamed(from_game, from, to_game, to)
+            }
+            (from, to) => patch::relist_entry(&self.path, from, to),
+        }
+    }
+
+    /// Renames the game `from` to `to`, keeping its id, for a rename another
+    /// program made, and updates the active game if it was `from`.
+    fn game_renamed(&mut self, from: &OsStr, to: &OsStr) -> Result<()> {
+        let (from_path, to_path) = (self.path.join(from), self.path.join(to));
+        if !patch::disk_shows_rename(&from_path, &to_path) || !to_path.is_dir() {
+            return Ok(());
+        }
+
+        // A library that already has `to` renamed the game itself.
+        if self.game_by_name(to).is_none()
+            && let Some(game) = self.games.iter_mut().find(|game| game.name() == from)
+        {
+            game.set_name(to.to_owned());
+            fs::sort_by_name(&mut self.games, Game::name);
+            self.move_problems(&from_path, &to_path);
+        }
+
+        patch::rename_active_game(&self.path, from, Some(to))
+    }
+
+    /// Renames the profile `from` to `to`, keeping its id, for a rename
+    /// another program made, and updates its game's active profile if it was
+    /// `from`.
+    ///
+    /// A profile moved to another game gets a new id, since its id holds the
+    /// id of its game, and is no longer its old game's active profile.
+    fn profile_renamed(
+        &mut self,
+        from_game: &OsStr,
+        from: &OsStr,
+        to_game: &OsStr,
+        to: &OsStr,
+    ) -> Result<()> {
+        let game_path = self.path.join(from_game);
+        let (from_path, to_path) = (game_path.join(from), self.path.join(to_game).join(to));
+        if !patch::disk_shows_rename(&from_path, &to_path) || !to_path.is_dir() {
+            return Ok(());
+        }
+
+        if from_game != to_game {
+            return patch::rename_active_profile(&game_path, from, None);
+        }
+
+        // A library that already has `to` renamed the profile itself.
+        if let Some(game) = self.games.iter_mut().find(|game| game.name() == from_game)
+            && game.profile_by_name(to).is_none()
+            && let Some(id) = game.profile_by_name(from).map(Profile::id)
+        {
+            game.rename_profile(id, to.to_owned());
+            self.move_problems(&from_path, &to_path);
+        }
+
+        patch::rename_active_profile(&game_path, from, Some(to))
     }
 
     /// Lists the games again, then reads the game `id` again, for an

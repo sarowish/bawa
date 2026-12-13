@@ -4,8 +4,9 @@ mod common;
 
 use bawa_core::{Parent, Position, SaveLibrary};
 use common::{Fixture, drain, open_profile};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
+    fs,
     sync::mpsc::{self, Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
@@ -92,4 +93,34 @@ fn catching_up_causes_no_more_changes() {
     // About four times the time the watcher waits for events to stop.
     let wait = Duration::from_secs(1);
     assert_eq!(woken.recv_timeout(wait), Err(RecvTimeoutError::Timeout));
+}
+
+#[test]
+fn an_entry_another_program_renames_keeps_its_id() {
+    let fixture = Fixture::new();
+    fixture.file("g/p/a");
+    let id = "00000000-0000-0000-0000-00000000000a";
+    fixture.state("g/p", json!({ "entries": [{ "name": "a", "id": id }] }));
+    let (mut library, profile) = open_profile(&fixture, "g", "p");
+    library.track_changes(true);
+    let woken = watch(&mut library);
+    catch_up_on_start(&mut library, &woken);
+    let entry = common::entry(&library, profile, "a");
+
+    let path = |name| fixture.path().join("g/p").join(name);
+    fs::rename(path("a"), path("b")).unwrap();
+
+    let changes = catch_up_until(&mut library, &fixture, &woken, "entry renamed a -> b");
+    assert!(
+        changes
+            .iter()
+            .any(|change| change == "entry renamed a -> b"),
+        "{changes:?}"
+    );
+    assert_eq!(common::entry(&library, profile, "b"), entry);
+
+    // The id stays stored for other processes, and the next time the profile
+    // is opened.
+    let state: Value = serde_json::from_slice(&fixture.read_state("g/p")).unwrap();
+    assert_eq!(state["entries"], json!([{ "name": "b", "id": id }]));
 }

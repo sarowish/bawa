@@ -3,8 +3,25 @@
 
 use super::SaveLibrary;
 use crate::{change::Change, error::Error, id::ProfileId, lock::LockFile, watch::Pending};
-use notify_debouncer_full::notify;
-use std::{fs, io, path::Path, sync::Arc, time::Duration};
+use crate::{
+    format::STATE_FILE,
+    game::{Game, Profile},
+    position::{Parent, Position},
+};
+use notify_debouncer_full::{
+    DebouncedEvent,
+    notify::{
+        self, Event, EventKind,
+        event::{ModifyKind, RenameMode},
+    },
+};
+use serde_json::{Value, json};
+use std::{
+    fs, io,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tempfile::TempDir;
 
 /// Creates the files at `paths`, relative to `dir`, with their folders.
@@ -206,6 +223,151 @@ fn errors_of_the_watcher_are_returned_after_reading_everything_again() {
             &failed[..],
             [Error::Watch { source, .. }] if source.kind() == io::ErrorKind::QuotaExceeded
         ),
+        "{failed:?}"
+    );
+    assert_eq!(entries_added(&mut library), ["b"]);
+}
+
+/// Writes the state file of the folder at `folder`, relative to `dir`, with
+/// the fields of `state`.
+fn state(dir: &Path, folder: &str, mut state: Value) {
+    state["version"] = json!({ "major": 1, "minor": 0 });
+    fs::write(dir.join(folder).join(STATE_FILE), state.to_string()).unwrap();
+}
+
+/// Renames `from` to `to`, relative to `dir`, and hands the library the
+/// rename as its watcher reports it.
+fn rename(library: &SaveLibrary, dir: &Path, from: &str, to: &str) {
+    fs::rename(dir.join(from), dir.join(to)).unwrap();
+
+    let kind = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+    let event = Event::new(kind)
+        .add_path(dir.join(from))
+        .add_path(dir.join(to));
+    let event = DebouncedEvent::new(event, Instant::now());
+    library.shared.handle(dir, Ok(vec![event]));
+}
+
+#[test]
+fn a_game_renamed_by_another_program_keeps_its_id_and_stays_active() {
+    let dir = TempDir::new().unwrap();
+    files(dir.path(), &["g/p/a"]);
+    state(dir.path(), "", json!({ "active_game": "g" }));
+    let (mut library, profiles) = open(dir.path(), &["p"]);
+    let game = library.game_by_name("g").unwrap().id();
+
+    rename(&library, dir.path(), "g", "h");
+    library.catch_up().unwrap();
+
+    assert_eq!(library.game_by_name("h").map(Game::id), Some(game));
+    assert_eq!(library.active_game(), Some(game));
+    assert!(library.entries(profiles[0]).is_ok());
+    let changes = library.drain_changes().collect::<Vec<_>>();
+    assert!(
+        matches!(&changes[..], [Change::GameRenamed { game: renamed, .. }] if renamed.id == game),
+        "{changes:?}"
+    );
+}
+
+#[test]
+fn a_profile_renamed_by_another_program_keeps_its_id_and_stays_active() {
+    let dir = TempDir::new().unwrap();
+    files(dir.path(), &["g/p/a"]);
+    state(dir.path(), "g", json!({ "active_profile": "p" }));
+    let (mut library, profiles) = open(dir.path(), &["p"]);
+    let profile = profiles[0];
+
+    rename(&library, dir.path(), "g/p", "g/q");
+    library.catch_up().unwrap();
+
+    let game = library.game_by_name("g").unwrap();
+    assert_eq!(game.profile_by_name("q").map(Profile::id), Some(profile));
+    assert_eq!(game.active_profile(), Some(profile));
+    assert!(library.entries(profile).is_ok());
+    let changes = library.drain_changes().collect::<Vec<_>>();
+    assert!(
+        matches!(&changes[..], [Change::ProfileRenamed { profile: renamed, .. }] if renamed.id == profile),
+        "{changes:?}"
+    );
+}
+
+#[test]
+fn a_profile_moved_to_another_game_is_no_longer_active_in_its_old_game() {
+    let dir = TempDir::new().unwrap();
+    files(dir.path(), &["g/p/a", "h/q/a"]);
+    state(dir.path(), "g", json!({ "active_profile": "p" }));
+    let (mut library, _) = open(dir.path(), &["p"]);
+    let game = library.game_by_name("g").unwrap().id();
+
+    rename(&library, dir.path(), "g/p", "h/p");
+    library.catch_up().unwrap();
+
+    // A new profile with the old name isn't taken for the active one.
+    fs::create_dir(dir.path().join("g/p")).unwrap();
+    library.read_game(game).unwrap();
+    assert_eq!(library.game(game).unwrap().active_profile(), None);
+}
+
+#[test]
+fn an_operation_keeps_the_id_of_an_entry_renamed_before_catching_up() {
+    let dir = TempDir::new().unwrap();
+    files(dir.path(), &["g/p/a"]);
+    let id = "00000000-0000-0000-0000-00000000000a";
+    state(
+        dir.path(),
+        "g/p",
+        json!({ "entries": [{ "name": "a", "id": id }] }),
+    );
+    let (mut library, profiles) = open(dir.path(), &["p"]);
+    let profile = profiles[0];
+    let entry = library.entries(profile).unwrap().entry_by_path("a");
+
+    rename(&library, dir.path(), "g/p/a", "g/p/b");
+    let at = Position::Last(Parent::Profile(profile));
+    library.create_folder(at, "f").unwrap();
+
+    assert_eq!(library.entries(profile).unwrap().entry_by_path("b"), entry);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_state_file_that_cannot_be_updated_for_a_rename_fails_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    files(dir.path(), &["g/p/a"]);
+    let id = "00000000-0000-0000-0000-00000000000a";
+    state(
+        dir.path(),
+        "g/p",
+        json!({ "entries": [{ "name": "a", "id": id }] }),
+    );
+    let (mut library, _) = open(dir.path(), &["p"]);
+    let game = library.game_by_name("g").unwrap().id();
+
+    rename(&library, dir.path(), "g/p/a", "g/p/b");
+    // State files are replaced through a temporary file in their folder.
+    let p = dir.path().join("g/p");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o555)).unwrap();
+    let restore = || fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    // Permissions don't keep root from writing.
+    if fs::write(p.join("probe"), "").is_ok() {
+        restore();
+        return;
+    }
+
+    // The operation doesn't fail for the rename, which is left to catch up
+    // with.
+    let created = library.create_profile(game, "q");
+    let result = library.catch_up();
+    restore();
+    created.unwrap();
+
+    let Err(Error::CatchUpFailed { failed }) = result else {
+        panic!("expected CatchUpFailed, got {result:?}");
+    };
+    assert!(
+        matches!(&failed[..], [Error::WriteStateFile { path, .. }] if path == &p.join(STATE_FILE)),
         "{failed:?}"
     );
     assert_eq!(entries_added(&mut library), ["b"]);
