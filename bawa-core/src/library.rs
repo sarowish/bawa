@@ -363,7 +363,7 @@ impl SaveLibrary {
                     return Ok(());
                 }
 
-                let game_path = library.path.join(library.game(id)?.name());
+                let game_path = library.game_path(id)?;
                 library.ensure_writable(&game_path.join(STATE_FILE))?;
 
                 let game = library.game_mut(id)?;
@@ -382,7 +382,7 @@ impl SaveLibrary {
         self.changing(
             |library| library.read_game_again(game),
             |library| {
-                let path = library.path.join(library.game(game)?.name()).join(name);
+                let path = library.game_path(game)?.join(name);
                 create_folder(&path)?;
 
                 let profile = Profile::created(name.into(), game);
@@ -408,7 +408,7 @@ impl SaveLibrary {
                     return Ok(());
                 }
 
-                let game_path = library.path.join(library.game(game)?.name());
+                let game_path = library.game_path(game)?;
                 let is_active = library.game(game)?.active_profile() == Some(id);
                 if is_active {
                     library.ensure_writable(&game_path.join(STATE_FILE))?;
@@ -442,7 +442,7 @@ impl SaveLibrary {
             |library| {
                 let profile = library.profile(id)?;
                 let was_read = profile.is_read();
-                let game_path = library.path.join(library.game(game)?.name());
+                let game_path = library.game_path(game)?;
                 let path = game_path.join(profile.name());
 
                 let is_active = library.game(game)?.active_profile() == Some(id);
@@ -489,7 +489,7 @@ impl SaveLibrary {
                     return Ok(());
                 }
 
-                let game_path = library.path.join(library.game(game)?.name());
+                let game_path = library.game_path(game)?;
                 library.ensure_writable(&game_path.join(STATE_FILE))?;
 
                 let game = library.game_mut(game)?;
@@ -1101,7 +1101,7 @@ impl SaveLibrary {
     }
 
     fn read_game_unlocked(&mut self, id: GameId) -> Result<()> {
-        let path = self.path.join(self.game(id)?.name());
+        let path = self.game_path(id)?;
         let (problem, removed) = self.game_mut(id)?.read(&path)?;
 
         self.set_problem(&path.join(STATE_FILE), problem);
@@ -1153,6 +1153,11 @@ impl SaveLibrary {
             .context(StaleIdSnafu {
                 kind: IdKind::Profile,
             })
+    }
+
+    /// Returns the game's folder.
+    fn game_path(&self, id: GameId) -> Result<PathBuf> {
+        Ok(self.path.join(self.game(id)?.name()))
     }
 
     /// Returns the profile's folder.
