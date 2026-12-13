@@ -111,6 +111,15 @@ impl LockFile {
     }
 }
 
+#[cfg(test)]
+impl LockFile {
+    /// Waits only `timeout` for other processes, so tests of
+    /// [`Error::Busy`](crate::Error::Busy) are quick.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+}
+
 impl Guard<'_> {
     /// Returns `false` if the system can't lock files, so nothing is locked.
     pub fn is_locked(&self) -> bool {

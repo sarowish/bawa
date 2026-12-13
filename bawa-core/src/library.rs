@@ -3,11 +3,11 @@ use crate::{
     entries::Entries,
     entry::{self, Entry},
     error::{
-        CopySnafu, CreateFolderSnafu, CreateStateDirSnafu, EntriesFailedSnafu, Error, IdKind,
-        InvalidSaveFilePathReason, InvalidSaveFilePathSnafu, LoadNotRecordedSnafu, LoadSnafu,
-        MoveIntoItselfSnafu, NameTakenSnafu, NoSaveFilePathSnafu, NotAFolderSnafu, NotASaveSnafu,
-        NotReadSnafu, NotUtf8Snafu, OtherProfileSnafu, Problem, ProblemKind, RemoveSnafu,
-        RenameSnafu, Result, StaleIdSnafu, StateNotWritableSnafu,
+        CatchUpFailedSnafu, CopySnafu, CreateFolderSnafu, CreateStateDirSnafu, EntriesFailedSnafu,
+        Error, IdKind, InvalidSaveFilePathReason, InvalidSaveFilePathSnafu, LoadNotRecordedSnafu,
+        LoadSnafu, MoveIntoItselfSnafu, NameTakenSnafu, NoSaveFilePathSnafu, NotAFolderSnafu,
+        NotASaveSnafu, NotReadSnafu, NotUtf8Snafu, OtherProfileSnafu, Problem, ProblemKind,
+        RemoveSnafu, RenameSnafu, Result, StaleIdSnafu, StateNotWritableSnafu,
     },
     format::{self, LoadedSave, RootState, STATE_FILE, Unknown},
     fs,
@@ -17,6 +17,7 @@ use crate::{
     position::{Parent, Place, Position},
     tree::NodeId,
     validate::{ensure_outside_state_dir, validate_name, validate_save_file_path},
+    watch::{self, Pending, Shared, Watcher},
 };
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use std::{
@@ -38,12 +39,16 @@ use std::{
 /// profile with [`read_active`](Self::read_active).
 ///
 /// Each of these methods reads again what was read before, so the library
-/// can follow changes made by other processes, and what's still there keeps
-/// its id. Games and profiles are recognized by name, so a renamed one gets a
-/// new id. Entries are recognized by the id stored for them in the profile's
-/// state, or else by their name and folder, so an entry renamed or moved
-/// without updating the profile's state, as a file manager does, gets a new
-/// id too.
+/// can catch up with changes made by other processes, and what's still there
+/// keeps its id. Games and profiles are recognized by name, so a renamed one
+/// gets a new id. Entries are recognized by the id stored for them in the
+/// profile's state, or else by their name and folder, so an entry renamed or
+/// moved without updating the profile's state, as a file manager does, gets a
+/// new id too. Reading never writes anything.
+///
+/// To catch up with the changes other processes make as they happen, a
+/// frontend [`watch`](Self::watch)es the library, and calls
+/// [`catch_up`](Self::catch_up) when the watch says changes are waiting.
 ///
 /// Operations, like [`create_game`](Self::create_game), first read again what
 /// they change, so they work on what other processes left, and fail with
@@ -68,6 +73,9 @@ pub struct SaveLibrary {
     unknown: Unknown,
     problems: Vec<Problem>,
     changes: Changes,
+    /// Shared with the thread of the watcher, which adds what changed.
+    shared: Arc<Shared>,
+    watcher: Option<Watcher>,
 }
 
 // A frontend may hand the library to a worker thread.
@@ -94,6 +102,8 @@ impl SaveLibrary {
             unknown: Unknown::new(),
             problems: Vec::new(),
             changes: Changes::default(),
+            shared: Arc::new(Shared::new()),
+            watcher: None,
         };
         library.read_games()?;
 
@@ -223,6 +233,68 @@ impl SaveLibrary {
 
             Ok(())
         })
+    }
+
+    /// Starts watching the state directory, so the library can catch up with
+    /// the changes other processes make to it. Replaces the watch started
+    /// before, if any; if the new one can't start, the old one keeps running.
+    ///
+    /// The watch runs on a thread of its own. When changes are waiting, it
+    /// calls `wake`, and the frontend then calls [`catch_up`](Self::catch_up)
+    /// on the thread that owns the library. `wake` isn't called again until
+    /// `catch_up` takes the changes. It runs on the watch's thread, so it
+    /// should only send a message or set a flag, and must not block. It may
+    /// be called once more after the watch is replaced or the library is
+    /// dropped.
+    ///
+    /// Changes made before the watch started are caught up with too: `wake`
+    /// is called right away, and the first `catch_up` reads again everything
+    /// that was read.
+    pub fn watch(&mut self, wake: impl FnMut() + Send + 'static) -> Result<()> {
+        let root = watch::canonical_root(&self.path)?;
+        let watcher = watch::watch(&root, &self.shared)?;
+
+        self.shared.set_wake(Box::new(wake));
+        // Dropping the old watcher stops it, without waiting for its thread.
+        self.watcher = Some(watcher);
+        self.shared.rescan();
+
+        Ok(())
+    }
+
+    /// Catches up with the changes the watch found since the last call: reads
+    /// again what changed, among what was read, and reports the changes like
+    /// reading does. Does nothing if no changes are waiting.
+    ///
+    /// Like reading, it never writes anything, so catching up never causes
+    /// more changes to catch up with.
+    ///
+    /// If something can't be read, the rest is still caught up with, and the
+    /// errors are returned together in
+    /// [`Error::CatchUpFailed`](crate::Error::CatchUpFailed). What failed is
+    /// read again when it changes next. Errors the watch ran into are
+    /// returned there too, after everything was read again in case it missed
+    /// changes. If another process keeps the state directory locked for too
+    /// long, fails with [`Error::Busy`](crate::Error::Busy) and keeps the
+    /// changes for the next call.
+    pub fn catch_up(&mut self) -> Result<()> {
+        let pending = self.shared.take();
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        // Taken only once `reading` holds the state directory's lock for
+        // reading. If that lock can't be taken, the work is still here to be
+        // put back.
+        let mut pending = Some(pending);
+        let result =
+            self.reading(|library| library.catch_up_unlocked(pending.take().expect("taken once")));
+
+        if let Some(pending) = pending {
+            self.shared.put_back(pending);
+        }
+
+        result
     }
 
     /// Creates a game named `name`, whose save file is at `save_file_path`,
@@ -1132,6 +1204,66 @@ impl SaveLibrary {
         Ok(())
     }
 
+    /// Reads again what `pending` names, among what was read, from the top
+    /// down: a profile is looked up after its game was read again, so one
+    /// that's gone is skipped instead of failing to read.
+    fn catch_up_unlocked(&mut self, pending: Pending) -> Result<()> {
+        let Pending {
+            rescan,
+            root,
+            games,
+            profiles,
+            errors,
+        } = pending;
+
+        let mut failed = Vec::new();
+        let mut note = |result: Result<()>| failed.extend(result.err());
+
+        if rescan || root {
+            note(self.read_games_unlocked());
+        }
+
+        let read_games: Vec<GameId> = if rescan {
+            (self.games.iter())
+                .filter(|game| game.is_read())
+                .map(Game::id)
+                .collect()
+        } else {
+            (games.iter())
+                .filter_map(|name| self.game_by_name(name))
+                .filter(|game| game.is_read())
+                .map(Game::id)
+                .collect()
+        };
+        for id in read_games {
+            note(self.read_game_unlocked(id));
+        }
+
+        let read_profiles: Vec<ProfileId> = if rescan {
+            (self.games.iter())
+                .flat_map(|game| game.profiles().into_iter().flatten())
+                .filter(|profile| profile.is_read())
+                .map(Profile::id)
+                .collect()
+        } else {
+            (profiles.iter())
+                .filter_map(|(game, profile)| self.game_by_name(game)?.profile_by_name(profile))
+                .filter(|profile| profile.is_read())
+                .map(Profile::id)
+                .collect()
+        };
+        for id in read_profiles {
+            note(self.read_profile_unlocked(id));
+        }
+
+        failed.extend(errors);
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            CatchUpFailedSnafu { failed }.fail()
+        }
+    }
+
     /// Lists the games again, then reads the game `id` again, for an
     /// operation on the game or its profiles.
     fn read_game_again(&mut self, id: GameId) -> Result<()> {
@@ -1380,3 +1512,6 @@ pub fn default_state_dir() -> Option<PathBuf> {
     // same directory.
     dir.map(|dir| dir.join("bawa"))
 }
+
+#[cfg(test)]
+mod tests;

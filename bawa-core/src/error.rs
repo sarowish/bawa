@@ -142,6 +142,22 @@ pub enum Error {
         source: Box<Error>,
     },
 
+    /// Watching the state directory for changes, or a problem the watch ran
+    /// into later. The system's limit on watched folders shows as a `source`
+    /// of kind [`QuotaExceeded`](io::ErrorKind::QuotaExceeded).
+    #[snafu(display("couldn't watch {}", path.display()))]
+    Watch { path: PathBuf, source: io::Error },
+
+    /// Catching up with the changes made to the state directory failed for
+    /// each error in `failed`. The other changes were caught up with. See
+    /// [`SaveLibrary::catch_up`](crate::SaveLibrary::catch_up).
+    #[snafu(display(
+        "{} {} while catching up with changes to the state directory",
+        failed.len(),
+        if failed.len() == 1 { "error" } else { "errors" },
+    ))]
+    CatchUpFailed { failed: Vec<Error> },
+
     #[snafu(display("{name:?} can't be used as a name: {reason}"))]
     InvalidName {
         name: String,
