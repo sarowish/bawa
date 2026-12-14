@@ -8,7 +8,7 @@
 
 use crate::{
     error::{Error, WatchSnafu},
-    format::STATE_FILE,
+    format::{LOAD_RECORD, STATE_FILE},
     fs::is_hidden,
 };
 use notify_debouncer_full::{
@@ -184,8 +184,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// to apply, then what to read again.
 #[derive(Debug, Default)]
 pub(crate) struct Pending {
-    /// Read everything again. The other targets are left empty while it's
-    /// set.
+    /// Read everything again, and the load record. The other targets are
+    /// left empty while it's set.
     pub rescan: bool,
     /// Read the state directory's state and list its games again.
     pub root: bool,
@@ -193,6 +193,8 @@ pub(crate) struct Pending {
     pub games: BTreeSet<OsString>,
     /// Read these profiles again, by the names of their game and their own.
     pub profiles: BTreeSet<(OsString, OsString)>,
+    /// Read the load record again, to report a load another library made.
+    pub load_record: bool,
     /// Renames to apply to the state files and the library, in the order
     /// they happened, so what was renamed keeps its id. They're kept while
     /// `rescan` is set.
@@ -220,6 +222,7 @@ enum Target {
     Root,
     Game(OsString),
     Profile(OsString, OsString),
+    LoadRecord,
 }
 
 impl Pending {
@@ -228,6 +231,7 @@ impl Pending {
             && !self.root
             && self.games.is_empty()
             && self.profiles.is_empty()
+            && !self.load_record
             && self.renames.is_empty()
             && self.errors.is_empty()
     }
@@ -237,6 +241,7 @@ impl Pending {
         self.root = false;
         self.games.clear();
         self.profiles.clear();
+        self.load_record = false;
     }
 
     /// Adds the renames in `events`, and what their paths, in the state
@@ -279,6 +284,7 @@ impl Pending {
             Target::Profile(game, profile) => {
                 self.profiles.insert((game, profile));
             }
+            Target::LoadRecord => self.load_record = true,
         }
 
         self.check_limit(limit);
@@ -329,6 +335,9 @@ impl Pending {
         for (game, profile) in other.profiles {
             self.add_target(Target::Profile(game, profile), limit);
         }
+        if other.load_record {
+            self.add_target(Target::LoadRecord, limit);
+        }
         for rename in other.renames {
             self.add_rename(rename, limit);
         }
@@ -375,8 +384,12 @@ fn target(root: &Path, path: &Path) -> Option<Target> {
         return Some(Target::Rescan);
     };
 
-    // The only hidden name that counts is the state file of the state
-    // directory, a game or a profile.
+    if names == [OsStr::new(LOAD_RECORD)] {
+        return Some(Target::LoadRecord);
+    }
+
+    // Besides the load record, the only hidden name that counts is the state
+    // file of the state directory, a game or a profile.
     if let Some(i) = names.iter().position(|name| is_hidden(name)) {
         let is_state_file = i == names.len() - 1 && i < 3 && names[i] == STATE_FILE;
         if !is_state_file {
@@ -529,6 +542,15 @@ mod tests {
     }
 
     #[test]
+    fn writing_the_load_record_targets_only_it() {
+        // The load record is written like a state file.
+        let pending = pending(&[renamed(".tmp1234", ".last-load.json")]);
+
+        assert!(pending.load_record);
+        assert!(!pending.root && pending.games.is_empty() && pending.profiles.is_empty());
+    }
+
+    #[test]
     fn hidden_files_and_what_is_inside_hidden_folders_target_nothing() {
         let pending = pending(&[
             created(".lock"),
@@ -539,6 +561,9 @@ mod tests {
             created("g/p/.tmp1234"),
             created("g/p/.hidden/s"),
             created("g/p/f/.state.json"),
+            // Only the state directory has a load record.
+            created("g/.last-load.json"),
+            created("g/p/.last-load.json"),
         ]);
 
         assert!(pending.is_empty());

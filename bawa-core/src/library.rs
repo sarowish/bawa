@@ -1,5 +1,5 @@
 use crate::{
-    change::{self, Change, Changes, Snapshot},
+    change::{self, Change, Changes, EntryRef, LoadOrigin, Snapshot},
     entries::Entries,
     entry::{self, Entry},
     error::{
@@ -50,7 +50,8 @@ use std::{
 /// To catch up with the changes other processes make as they happen, a
 /// frontend [`watch`](Self::watch)es the library, and calls
 /// [`catch_up`](Self::catch_up) when the watch says changes are waiting.
-/// While it watches, what other programs rename or move keeps its id.
+/// While it watches, what other programs rename or move keeps its id, and
+/// the saves other libraries load are reported.
 ///
 /// Operations, like [`create_game`](Self::create_game), first read again what
 /// they change, so they work on what other processes left, and fail with
@@ -75,6 +76,9 @@ pub struct SaveLibrary {
     unknown: Unknown,
     problems: Vec<Problem>,
     changes: Changes,
+    /// The sequence of the last load record this library wrote or saw, so it
+    /// reports each load another library makes once, and none of its own.
+    last_load: Option<u64>,
     /// Shared with the thread of the watcher, which adds what changed.
     shared: Arc<Shared>,
     watcher: Option<Watcher>,
@@ -95,6 +99,9 @@ impl SaveLibrary {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         std::fs::create_dir_all(&path).context(CreateStateDirSnafu { path: &path })?;
+        // The load already recorded was made before the library opened, so
+        // catching up doesn't report it.
+        let last_load = format::read_load_record(&path).map(|record| record.sequence);
 
         let mut library = Self {
             lock: Arc::new(LockFile::open(&path)?),
@@ -104,6 +111,7 @@ impl SaveLibrary {
             unknown: Unknown::new(),
             problems: Vec::new(),
             changes: Changes::default(),
+            last_load,
             shared: Arc::new(Shared::new()),
             watcher: None,
         };
@@ -283,6 +291,17 @@ impl SaveLibrary {
     /// where something was renamed to, and possibly an entry renamed together
     /// with its profile or game, before the watch reported either.
     ///
+    /// A save another library loaded, in this process or another one, is
+    /// reported after the changes found by reading again, as
+    /// [`Change::SaveLoaded`](crate::Change::SaveLoaded) with
+    /// [`LoadOrigin::Observed`](crate::LoadOrigin::Observed). The state
+    /// directory only records the last load, so only the last one since the
+    /// last call is reported, and only if its profile was read and the save
+    /// is still where it was loaded from. Loads made before the library was
+    /// opened aren't reported. In the rare case that the record was removed,
+    /// and the loads made since brought its count back to where this library
+    /// last saw it, the last of them isn't reported either.
+    ///
     /// If something can't be read, or a state file can't be updated, the rest
     /// is still caught up with, and the errors are returned together in
     /// [`Error::CatchUpFailed`](crate::Error::CatchUpFailed). What couldn't be
@@ -301,16 +320,31 @@ impl SaveLibrary {
         // Updating state files for renames needs the lock for changing the
         // state directory; reading again only needs it for reading.
         let exclusive = !pending.renames.is_empty();
+        let check_load = pending.rescan || pending.load_record;
 
         // Taken only once the state directory's lock is held. If the lock
         // can't be taken, the work is still here to be put back.
         let mut pending = Some(pending);
+        let mut loaded = None;
         let result = self.locked(exclusive, |library| {
-            library.catch_up_unlocked(pending.take().expect("taken once"))
+            let result = library.catch_up_unlocked(pending.take().expect("taken once"));
+            if check_load {
+                loaded = library.observed_load();
+            }
+            result
         });
 
         if let Some(pending) = pending {
             self.shared.put_back(pending);
+        }
+
+        // Reported after the changes reading again found, which the load may
+        // have made, like making the save active.
+        if let Some(save) = loaded {
+            self.changes.push(Change::SaveLoaded {
+                save,
+                origin: LoadOrigin::Observed,
+            });
         }
 
         result
@@ -999,8 +1033,8 @@ impl SaveLibrary {
 
     /// Copies the save to its game's save file and, if `mark_active`, makes it
     /// its profile's active save. Then records the load in the state
-    /// directory, so other processes can tell; see
-    /// [`Change::SaveLoaded`](crate::Change::SaveLoaded).
+    /// directory, so other libraries can report it; see
+    /// [`LoadOrigin::Observed`](crate::LoadOrigin::Observed).
     ///
     /// The game's save file is written in place, so it stays the same file
     /// for the game. If writing it fails, it may be left incomplete, and the
@@ -1041,7 +1075,10 @@ impl SaveLibrary {
             },
         )?;
 
-        self.changes.push(Change::SaveLoaded { save });
+        self.changes.push(Change::SaveLoaded {
+            save,
+            origin: LoadOrigin::Local,
+        });
         marked
     }
 
@@ -1056,8 +1093,9 @@ impl SaveLibrary {
     }
 
     /// Writes the load record for the save `node` of the profile, unless a
-    /// name it holds isn't valid UTF-8.
-    fn record_load(&self, profile: ProfileId, node: NodeId) {
+    /// name it holds isn't valid UTF-8, and remembers it, so catching up
+    /// doesn't report it.
+    fn record_load(&mut self, profile: ProfileId, node: NodeId) {
         let Ok(profile) = self.profile(profile) else {
             return;
         };
@@ -1068,22 +1106,42 @@ impl SaveLibrary {
             .expect("a save was loaded from the profile")
             .entries;
 
-        if let (Some(game), Some(profile), Some(save)) = (
+        let (Some(game), Some(profile), Some(save)) = (
             game.name().to_str(),
             profile.name().to_str(),
             entry::relative_path(entries, node),
-        ) {
-            let id = entries[node].stored_id();
-            format::record_load(
-                &self.path,
-                &LoadedSave {
-                    game,
-                    profile,
-                    save: &save,
-                    id,
-                },
-            );
+        ) else {
+            return;
+        };
+        let loaded = LoadedSave {
+            game,
+            profile,
+            save: &save,
+            id: entries[node].stored_id(),
+        };
+
+        if let Some(sequence) = format::record_load(&self.path, &loaded) {
+            self.last_load = Some(sequence);
         }
+    }
+
+    /// Reads the load record, and returns the save it names if the record
+    /// changed since this library last wrote or saw it, and the save is in a
+    /// profile that was read. Remembers the record either way.
+    fn observed_load(&mut self) -> Option<EntryRef> {
+        let record = format::read_load_record(&self.path)?;
+        if self.last_load == Some(record.sequence) {
+            return None;
+        }
+        self.last_load = Some(record.sequence);
+
+        let profile = (self.game_by_name(&record.game)?).profile_by_name(&record.profile)?;
+        let entries = &profile.contents()?.entries;
+        let node = entry::find_by_path(entries, &record.save)?;
+
+        entries[node]
+            .is_file()
+            .then(|| change::entry_ref(entries, profile.id(), node))
     }
 
     /// Runs `read` while holding the lock for reading, and records the changes
@@ -1248,6 +1306,8 @@ impl SaveLibrary {
             root,
             games,
             profiles,
+            // Checked by `catch_up`, which reports the load last.
+            load_record: _,
             renames,
             errors,
         } = pending;

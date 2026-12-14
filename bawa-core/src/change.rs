@@ -109,10 +109,11 @@ pub enum Change {
         profile: ProfileRef,
         save: Option<EntryRef>,
     },
-    /// The save was copied to its game's save file by this library, after
-    /// the save was made active, if it was.
+    /// The save was copied to its game's save file, after the save was made
+    /// active, if it was. `origin` says which library loaded it.
     SaveLoaded {
         save: EntryRef,
+        origin: LoadOrigin,
     },
     /// The save's contents were replaced with its game's save file by this
     /// library.
@@ -126,6 +127,18 @@ pub enum Change {
     ProblemCleared {
         file: PathBuf,
     },
+}
+
+/// Which library loaded a save, for [`Change::SaveLoaded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LoadOrigin {
+    /// This library loaded the save.
+    Local,
+    /// Another library loaded the save, in this process or another one. This
+    /// library found out while catching up with the changes to the state
+    /// directory; see [`SaveLibrary::catch_up`].
+    Observed,
 }
 
 /// The changes collected for a frontend.

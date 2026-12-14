@@ -1,4 +1,4 @@
-pub use change::{Change, EntryRef, GameRef, ProfileRef};
+pub use change::{Change, EntryRef, GameRef, LoadOrigin, ProfileRef};
 pub use entries::{Entries, WalkItem};
 pub use entry::Entry;
 pub use error::{

@@ -5,7 +5,7 @@
     reason = "each test file is its own crate, which uses only some of these"
 )]
 
-use bawa_core::{Change, Entries, EntryId, Parent, ProfileId, SaveLibrary};
+use bawa_core::{Change, Entries, EntryId, LoadOrigin, Parent, ProfileId, SaveLibrary};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tempfile::TempDir;
@@ -169,7 +169,14 @@ pub fn describe(change: &Change, root: &Path) -> String {
             Some(save) => format!("active save {}", path(&save.relative_path)),
             None => "no active save".to_owned(),
         },
-        Change::SaveLoaded { save } => format!("save loaded {}", path(&save.relative_path)),
+        Change::SaveLoaded { save, origin } => {
+            let by = match origin {
+                LoadOrigin::Local => "",
+                LoadOrigin::Observed => " (observed)",
+                _ => unimplemented!("a load origin the tests don't know"),
+            };
+            format!("save loaded {}{by}", path(&save.relative_path))
+        }
         Change::SaveReplaced { save } => format!("save replaced {}", path(&save.relative_path)),
         Change::ProblemFound(problem) => {
             format!(

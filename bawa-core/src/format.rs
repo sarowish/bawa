@@ -57,7 +57,8 @@
 //! Each load replaces the whole record, so fields a writer doesn't know
 //! aren't kept, and a field added later must be optional. The record is a
 //! hint: writers don't wait for it to reach the disk, and a record that can't
-//! be read or written is ignored.
+//! be read or written is ignored. A record with a newer major version is
+//! ignored too, except that the next record continues its `sequence`.
 
 use crate::{
     error::{
@@ -312,8 +313,9 @@ pub(crate) struct LoadedSave<'a> {
 }
 
 /// Replaces the load record of the state directory at `state_dir` with one
-/// for `loaded`. Failures are ignored: the record is only a hint.
-pub(crate) fn record_load(state_dir: &Path, loaded: &LoadedSave<'_>) {
+/// for `loaded`, and returns its sequence. Returns `None` if it can't be
+/// written, which is otherwise ignored: the record is only a hint.
+pub(crate) fn record_load(state_dir: &Path, loaded: &LoadedSave<'_>) -> Option<u64> {
     #[derive(Deserialize)]
     struct Previous {
         sequence: u64,
@@ -343,7 +345,28 @@ pub(crate) fn record_load(state_dir: &Path, loaded: &LoadedSave<'_>) {
         id: loaded.id,
     };
 
-    let _ = fs::write_unsynced(&path, &stamped(&record));
+    fs::write_unsynced(&path, &stamped(&record)).ok()?;
+    Some(record.sequence)
+}
+
+/// A load record, read back. The fields are those described in the
+/// [module docs](self); `id` isn't needed.
+#[derive(Deserialize)]
+pub(crate) struct LoadRecord {
+    pub sequence: u64,
+    pub game: String,
+    pub profile: String,
+    pub save: String,
+}
+
+/// Reads the load record of the state directory at `state_dir`. Returns
+/// `None` if there's none, or if it can't be read or has a newer major
+/// version: the record is only a hint.
+pub(crate) fn read_load_record(state_dir: &Path) -> Option<LoadRecord> {
+    match read(&state_dir.join(LOAD_RECORD)) {
+        Ok(ReadState::Known(record)) => Some(record),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

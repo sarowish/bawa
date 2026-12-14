@@ -2,7 +2,10 @@
 //! the watcher would hand over, so they don't wait for a real watcher.
 
 use super::SaveLibrary;
-use crate::{change::Change, error::Error, id::ProfileId, lock::LockFile, watch::Pending};
+use crate::{
+    change::Change, error::Error, format::LOAD_RECORD, id::ProfileId, lock::LockFile,
+    watch::Pending,
+};
 use crate::{
     format::STATE_FILE,
     game::{Game, Profile},
@@ -371,4 +374,159 @@ fn a_state_file_that_cannot_be_updated_for_a_rename_fails_alone() {
         "{failed:?}"
     );
     assert_eq!(entries_added(&mut library), ["b"]);
+}
+
+/// Creates the saves at `paths`, relative to `dir`, in profiles of the game
+/// `g`, whose save file is in the folder `saves`.
+fn loadable(dir: &Path, saves: &Path, paths: &[&str]) {
+    files(dir, paths);
+    let save_file = saves.join("save");
+    state(
+        dir,
+        "g",
+        json!({ "save_file_path": save_file.to_str().unwrap() }),
+    );
+}
+
+/// Loads the save at `path` in the profile, and makes it active if
+/// `mark_active`.
+fn load(library: &mut SaveLibrary, profile: ProfileId, path: &str, mark_active: bool) {
+    let save = (library.entries(profile).unwrap())
+        .entry_by_path(path)
+        .unwrap();
+    library.load(save, mark_active).unwrap();
+}
+
+/// Adds the load record to what the library reads again.
+fn pend_load(library: &SaveLibrary) {
+    library.shared.add(Pending {
+        load_record: true,
+        ..Pending::default()
+    });
+}
+
+/// Returns the active saves and the loads reported since the last call, in
+/// order, by the names of the saves.
+fn loads(library: &mut SaveLibrary) -> Vec<String> {
+    (library.drain_changes())
+        .filter_map(|change| match change {
+            Change::ActiveSaveChanged {
+                save: Some(save), ..
+            } => Some(format!("active save {}", save.name.to_string_lossy())),
+            Change::SaveLoaded { save, origin } => {
+                Some(format!("{origin:?} load {}", save.name.to_string_lossy()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_load_by_another_library_is_reported_once_after_what_it_changed() {
+    let (dir, saves) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    loadable(dir.path(), saves.path(), &["g/p/s"]);
+    let (mut library, _) = open(dir.path(), &["p"]);
+    let (mut other, other_profiles) = open(dir.path(), &["p"]);
+
+    load(&mut other, other_profiles[0], "s", true);
+    // Making the save active changes the state of its profile.
+    pend_profile(&library, "p");
+    pend_load(&library);
+    library.catch_up().unwrap();
+    assert_eq!(loads(&mut library), ["active save s", "Observed load s"]);
+
+    // Reading the record again finds the same load.
+    pend_load(&library);
+    library.catch_up().unwrap();
+    assert_eq!(loads(&mut library), Vec::<String>::new());
+
+    // A load that doesn't make the save active only changes the record.
+    load(&mut other, other_profiles[0], "s", false);
+    pend_load(&library);
+    library.catch_up().unwrap();
+    assert_eq!(loads(&mut library), ["Observed load s"]);
+}
+
+#[test]
+fn a_library_does_not_report_its_own_load_again() {
+    let (dir, saves) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    loadable(dir.path(), saves.path(), &["g/p/s"]);
+    let (mut library, profiles) = open(dir.path(), &["p"]);
+
+    load(&mut library, profiles[0], "s", true);
+    // Making the save active changes the state of its profile.
+    pend_profile(&library, "p");
+    pend_load(&library);
+    library.catch_up().unwrap();
+
+    assert_eq!(loads(&mut library), ["active save s", "Local load s"]);
+}
+
+#[test]
+fn only_loads_made_after_the_library_opened_are_reported() {
+    let (dir, saves) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    loadable(dir.path(), saves.path(), &["g/p/s", "g/p/t"]);
+    let (mut other, other_profiles) = open(dir.path(), &["p"]);
+    load(&mut other, other_profiles[0], "s", true);
+    let (mut library, _) = open(dir.path(), &["p"]);
+
+    // Watching starts by reading everything again, the load record too.
+    library.shared.rescan();
+    library.catch_up().unwrap();
+    assert_eq!(loads(&mut library), Vec::<String>::new());
+
+    load(&mut other, other_profiles[0], "t", true);
+    library.shared.rescan();
+    library.catch_up().unwrap();
+    assert_eq!(loads(&mut library), ["active save t", "Observed load t"]);
+}
+
+#[test]
+fn a_load_record_that_cannot_be_read_or_is_newer_is_ignored() {
+    let (dir, saves) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    loadable(dir.path(), saves.path(), &["g/p/s"]);
+    let record = dir.path().join(LOAD_RECORD);
+    fs::write(&record, "not a record").unwrap();
+    let (mut library, _) = open(dir.path(), &["p"]);
+
+    pend_load(&library);
+    library.catch_up().unwrap();
+
+    // A newer major version may mean something else by the same fields.
+    let newer = json!({
+        "version": { "major": 2, "minor": 0 },
+        "sequence": 7,
+        "game": "g",
+        "profile": "p",
+        "save": "s",
+    });
+    fs::write(&record, newer.to_string()).unwrap();
+    pend_load(&library);
+    library.catch_up().unwrap();
+
+    assert_eq!(loads(&mut library), Vec::<String>::new());
+    assert!(library.problems().is_empty(), "{:?}", library.problems());
+}
+
+#[test]
+fn a_load_in_a_profile_that_was_not_read_is_not_reported_later() {
+    let (dir, saves) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    loadable(dir.path(), saves.path(), &["g/p/s", "g/q/s"]);
+    let (mut library, _) = open(dir.path(), &["p"]);
+    let (mut other, other_profiles) = open(dir.path(), &["q"]);
+
+    load(&mut other, other_profiles[0], "s", true);
+    // Making the save active changes the state of its profile.
+    pend_profile(&library, "q");
+    pend_load(&library);
+    library.catch_up().unwrap();
+
+    let game = library.game_by_name("g").unwrap();
+    let q = game.profile_by_name("q").unwrap().id();
+    library.read_profile(q).unwrap();
+    // Watching again reads everything again, the load record too.
+    library.shared.rescan();
+    library.catch_up().unwrap();
+
+    assert_eq!(loads(&mut library), Vec::<String>::new());
 }
