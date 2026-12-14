@@ -88,6 +88,20 @@ impl<'a> Entries<'a> {
         Some(self.id(parent))
     }
 
+    /// Returns the entry right after this one in its folder, or among the
+    /// top-level entries, or `None` for the last one.
+    pub fn next_sibling(&self, id: EntryId) -> Option<EntryId> {
+        let next = self.tree[self.node(id)?].next_sibling()?;
+        Some(self.id(next))
+    }
+
+    /// Returns the entry right before this one in its folder, or among the
+    /// top-level entries, or `None` for the first one.
+    pub fn previous_sibling(&self, id: EntryId) -> Option<EntryId> {
+        let previous = self.tree[self.node(id)?].previous_sibling()?;
+        Some(self.id(previous))
+    }
+
     /// Returns an iterator over the folders containing the entry, from its
     /// parent up to the top-level folder. Unlike `Path::ancestors`, the entry
     /// itself isn't included.
@@ -98,6 +112,15 @@ impl<'a> Entries<'a> {
             .flat_map(move |node| tree.ancestors(node))
             .take_while(move |node| *node != root)
             .map(move |node| EntryId::new(profile, node))
+    }
+
+    /// Returns an iterator over all of the profile's entries in order,
+    /// depth-first: each folder comes right before its entries.
+    pub fn iter(&self) -> impl Iterator<Item = EntryId> + use<'a> {
+        let (tree, profile) = (self.tree, self.profile);
+
+        // Leaves out the root, which comes first.
+        (tree.descendants(self.root).skip(1)).map(move |node| EntryId::new(profile, node))
     }
 
     /// Walks through the profile's entries in order, depth-first, entering a

@@ -158,7 +158,10 @@ fn ids_from_another_library_are_stale() {
 
     let other_entries = other.entries(other_profile).unwrap();
     let other_entry = other_entries.entry_by_path("e").unwrap();
-    assert!(library.entries(profile).unwrap().get(other_entry).is_none());
+    let entries = library.entries(profile).unwrap();
+    assert!(entries.get(other_entry).is_none());
+    assert_eq!(entries.next_sibling(other_entry), None);
+    assert_eq!(entries.previous_sibling(other_entry), None);
 }
 
 /// The stored id `n`, as another process would have written it.
@@ -407,6 +410,41 @@ fn walk_yields_each_entry_it_reaches_with_its_depth() {
         assert_eq!(id, f);
         true
     });
+}
+
+#[test]
+fn iter_yields_every_entry_with_folders_before_their_entries() {
+    let fixture = Fixture::new();
+    fixture.file("g/p/a/b/s").file("g/p/a/t").file("g/p/c");
+
+    let (library, profile) = open_profile(&fixture, "g", "p");
+    let entries = library.entries(profile).unwrap();
+    let paths = (entries.iter())
+        .map(|id| entries.relative_path(id).unwrap())
+        .collect::<Vec<_>>();
+
+    assert_eq!(paths, ["a", "a/b", "a/b/s", "a/t", "c"]);
+}
+
+#[test]
+fn siblings_stop_at_both_ends_of_their_folder() {
+    let fixture = Fixture::new();
+    fixture.file("g/p/f/x").file("g/p/f/z").file("g/p/y");
+
+    let (library, profile) = open_profile(&fixture, "g", "p");
+    let entries = library.entries(profile).unwrap();
+    let [f, x, z, y] = ["f", "f/x", "f/z", "y"].map(|path| entries.entry_by_path(path).unwrap());
+
+    assert_eq!(entries.next_sibling(x), Some(z));
+    assert_eq!(entries.previous_sibling(z), Some(x));
+    // Not the folder's own siblings, nor the folder.
+    assert_eq!(entries.next_sibling(z), None);
+    assert_eq!(entries.previous_sibling(x), None);
+
+    assert_eq!(entries.next_sibling(f), Some(y));
+    assert_eq!(entries.previous_sibling(y), Some(f));
+    assert_eq!(entries.next_sibling(y), None);
+    assert_eq!(entries.previous_sibling(f), None);
 }
 
 #[test]
