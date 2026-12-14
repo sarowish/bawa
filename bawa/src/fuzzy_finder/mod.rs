@@ -10,28 +10,38 @@ use nucleo_matcher::{
     Config, Matcher, Utf32String,
     pattern::{CaseMatching, Normalization, Pattern},
 };
-use picker::Picker;
-
 mod item;
 pub mod picker;
 
-pub struct FuzzyFinder {
+/// Finds items by their labels. Each item carries a target of type `T`, such
+/// as the entry to jump to.
+pub struct FuzzyFinder<T> {
     matcher: Matcher,
     pub input: Input,
     pattern: Pattern,
-    pub picker: Option<Box<dyn Picker>>,
+    /// The items, while the finder is open.
+    items: Option<Vec<(Utf32String, T)>>,
     pub matched: StatefulList<Matched>,
     pub total_count: usize,
     pub match_count: usize,
 }
 
-impl Default for FuzzyFinder {
+/// Returns the paths matching `pattern`, best first.
+pub fn non_interactive<'a>(paths: &'a [String], pattern: &str) -> Vec<&'a String> {
+    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+    let pattern = Pattern::parse(pattern, CaseMatching::Ignore, Normalization::Smart);
+    let matched_paths = pattern.match_list(paths, &mut matcher);
+
+    matched_paths.into_iter().map(|(path, _)| path).collect()
+}
+
+impl<T> Default for FuzzyFinder<T> {
     fn default() -> Self {
         Self {
             matcher: Matcher::new(Config::DEFAULT.match_paths()),
             input: Input::new("> "),
             pattern: Pattern::default(),
-            picker: None,
+            items: None,
             matched: StatefulList::with_items(Vec::new()),
             total_count: 0,
             match_count: 0,
@@ -39,27 +49,26 @@ impl Default for FuzzyFinder {
     }
 }
 
-impl FuzzyFinder {
-    pub fn set_picker(&mut self, picker: impl Picker + 'static) {
-        self.total_count = picker.items().len();
-        self.picker = Some(Box::new(picker));
+impl<T> FuzzyFinder<T> {
+    /// Opens the finder on `items`, each a label to match and its target.
+    pub fn set_items(&mut self, items: Vec<(Utf32String, T)>) {
+        self.total_count = items.len();
+        self.items = Some(items);
     }
 
-    fn items(&self) -> Option<Vec<Utf32String>> {
-        self.picker.as_ref().map(|picker| picker.items())
-    }
-
-    pub fn selected_idx(&self) -> Option<usize> {
-        self.matched.get_selected().map(|item| item.idx)
+    /// Returns the target of the selected match.
+    pub fn selected_target(&self) -> Option<&T> {
+        let idx = self.matched.get_selected()?.idx;
+        Some(&self.items.as_ref()?[idx].1)
     }
 
     pub fn reset(&mut self) {
         self.input.set_text("");
-        self.picker.take();
+        self.items.take();
     }
 
     pub fn update_matches(&mut self) {
-        let Some(items) = self.items() else {
+        let Some(items) = &self.items else {
             return;
         };
 
@@ -68,7 +77,7 @@ impl FuzzyFinder {
 
         self.matched.items.clear();
 
-        for (idx, path) in items.iter().enumerate() {
+        for (idx, (path, _)) in items.iter().enumerate() {
             let mut indices = Vec::new();
             let score = self
                 .pattern
@@ -89,15 +98,9 @@ impl FuzzyFinder {
         self.matched.select_first();
     }
 
-    pub fn non_interactive<'a>(paths: &'a [String], pattern: &str) -> Vec<&'a String> {
-        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-        let pattern = Pattern::parse(pattern, CaseMatching::Ignore, Normalization::Smart);
-        let matched_paths = pattern.match_list(paths, &mut matcher);
-
-        matched_paths.into_iter().map(|(path, _)| path).collect()
-    }
-
-    pub fn run_inline(&mut self) -> Result<Option<&str>> {
+    /// Lets the user pick an item in a finder drawn below the command line,
+    /// unless there's at most one match, and returns its target.
+    pub fn run_inline(&mut self) -> Result<Option<&T>> {
         self.update_matches();
 
         if self.matched.items.len() > 1 {
@@ -124,18 +127,17 @@ impl FuzzyFinder {
             ui::restore();
         }
 
-        let selected_item = self.matched.get_selected();
-        Ok(selected_item.map(|item| item.text.as_str()))
+        Ok(self.selected_target())
     }
 
     pub fn is_active(&self) -> bool {
-        self.picker.is_some()
+        self.items.is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FuzzyFinder, Matched};
+    use super::{Matched, non_interactive};
 
     #[test]
     fn fuzzy_unicode() {
@@ -172,7 +174,7 @@ mod tests {
             String::from("Altus Plateau/Leyndell/Goldfrey.sl2"),
         ];
 
-        let matches = FuzzyFinder::non_interactive(strings, "godnob");
+        let matches = non_interactive(strings, "godnob");
 
         assert_eq!(matches.len(), 1);
     }

@@ -1,21 +1,16 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 use super::Mode;
 use crate::{
-    app::{App, SaveFileError, StatefulList},
+    app::{App, StatefulList},
     commands::{
         Command, ConfirmationCommand, GameSelectionCommand, HelpCommand, ProfileSelectionCommand,
     },
     config::{KEY_BINDINGS, OPTIONS},
     fuzzy_finder::FuzzyFinder,
-    game::{
-        Games,
-        creation::{CreatingGame, Step},
-    },
+    game_creation::{CreatingGame, Step},
     help::Help,
-    message::set_msg_if_error,
     search::Direction,
-    ui::confirmation::Context as ConfirmationContext,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -53,27 +48,13 @@ fn handle_key_normal_mode(key: KeyEvent, app: &mut App) -> bool {
             Command::UpDirectory => app.up_directory(),
             Command::JumpToParent => app.jump_to_parent(),
             Command::LoadSaveFile => app.load_selected_save_file(),
-            Command::LoadRandomSaveFile => {
-                let result = app.load_random_save_file();
-                app.show_load_result(result);
-            }
-            Command::LoadActiveSaveFile => {
-                let result = app.load_active_save_file();
-                app.show_load_result(result);
-            }
+            Command::LoadRandomSaveFile => app.load_random_save_file(),
+            Command::LoadActiveSaveFile => app.load_active_save_file(),
             Command::MarkSaveFile => app.mark_selected_save_file(),
-            Command::ImportSaveFile | Command::ImportSaveFileTopLevel => {
-                let top_level = *command != Command::ImportSaveFile;
-                let result = app.import_save_file(top_level);
-
-                if let Err(error @ SaveFileError::MissingSaveFilePath) = result {
-                    app.message.set_warning(&error.to_string());
-                } else if let Err(error) = result {
-                    app.message.set_error(&error.into());
-                }
-            }
-            Command::ReplaceSaveFile => app.prompt_for_confirmation(ConfirmationContext::Replacing),
-            Command::DeleteFile => app.prompt_for_confirmation(ConfirmationContext::Deletion),
+            Command::ImportSaveFile => app.import_save_file(false),
+            Command::ImportSaveFileTopLevel => app.import_save_file(true),
+            Command::ReplaceSaveFile => app.confirm_replacing(),
+            Command::DeleteFile => app.confirm_deletion(),
             Command::CreateFolder => app.take_input(Mode::FolderCreation(false)),
             Command::CreateFolderTopLevel => app.take_input(Mode::FolderCreation(true)),
             Command::Rename => app.enter_renaming(),
@@ -92,7 +73,11 @@ fn handle_key_normal_mode(key: KeyEvent, app: &mut App) -> bool {
             Command::OpenFuzzyFinder => app.open_fuzzy_finder(false),
             Command::OpenFuzzyFinderGlobal => app.open_fuzzy_finder(true),
             Command::MarkEntry => app.mark_entry(),
-            Command::Reset => app.tree_state.marked.clear(),
+            Command::Reset => {
+                if let Some(tree) = app.tree_mut() {
+                    tree.marked.clear();
+                }
+            }
             Command::Quit => return true,
         }
     }
@@ -101,8 +86,6 @@ fn handle_key_normal_mode(key: KeyEvent, app: &mut App) -> bool {
 }
 
 fn handle_key_game_selection_mode(key: KeyEvent, app: &mut App) -> bool {
-    let games = &mut app.games.inner;
-
     if let Some(command) = KEY_BINDINGS.game_selection.get(&key) {
         match command {
             GameSelectionCommand::Create => {
@@ -110,18 +93,16 @@ fn handle_key_game_selection_mode(key: KeyEvent, app: &mut App) -> bool {
                 app.take_input(Mode::GameCreation);
             }
             GameSelectionCommand::Rename => {
-                if let Some(game) = games.get_selected() {
-                    let name = game.name().into_owned();
+                if let Some(game) = app.games.selected.and_then(|id| app.library.game(id).ok()) {
+                    let name = game.name().to_string_lossy().into_owned();
                     app.take_input(Mode::GameRenaming);
                     app.footer_input.as_mut().unwrap().set_text(&name);
                 }
             }
-            GameSelectionCommand::Delete => {
-                app.prompt_for_confirmation(ConfirmationContext::GameDeletion);
-            }
+            GameSelectionCommand::Delete => app.confirm_game_deletion(),
             GameSelectionCommand::Select => app.confirm_game_selection(),
             GameSelectionCommand::SetSaveFile => {
-                if games.get_selected().is_some() {
+                if app.games.selected.is_some() {
                     app.mode = Mode::GameCreation;
                     app.game_creation = CreatingGame::edit_path();
                     app.choose_save_file_path();
@@ -131,14 +112,14 @@ fn handle_key_game_selection_mode(key: KeyEvent, app: &mut App) -> bool {
         }
     } else if let Some(command) = KEY_BINDINGS.get(&key) {
         match command {
-            Command::OnDown => games.next(),
-            Command::OnUp => games.previous(),
-            Command::SelectFirst => games.select_first(),
-            Command::SelectLast => games.select_last(),
+            Command::OnDown => app.games.next(),
+            Command::OnUp => app.games.previous(),
+            Command::SelectFirst => app.games.select_first(),
+            Command::SelectLast => app.games.select_last(),
             Command::EnterSearch => app.search_new_pattern(),
             Command::RepeatLastSearch => app.repeat_search(),
             Command::RepeatLastSearchBackward => app.repeat_search_reverse(),
-            Command::OpenProfileWindow if app.games.get_game().is_some() => {
+            Command::OpenProfileWindow if app.library.active_game().is_some() => {
                 app.open_profile_window();
             }
             Command::Quit => return true,
@@ -187,9 +168,9 @@ fn handle_key_game_creation_mode(key: KeyEvent, app: &mut App) -> bool {
                                 state.step =
                                     Step::SaveFileLocations(StatefulList::with_items(paths));
                             }
-                            Err(_) => app.message.set_error_from_str(
-                                "Couldn't find a savefile location for the game.",
-                            ),
+                            Err(_) => app
+                                .message
+                                .set_error("Couldn't find a savefile location for the game."),
                         }
                     }
                     GameSelectionCommand::Abort => state.step = Step::PresetOrManual(true),
@@ -213,22 +194,18 @@ fn handle_key_game_creation_mode(key: KeyEvent, app: &mut App) -> bool {
             if let Some(command) = KEY_BINDINGS.game_selection.get(&key) {
                 match command {
                     GameSelectionCommand::Select => {
-                        if let Some(path) = paths.get_selected() {
-                            set_msg_if_error!(
-                                app.message,
-                                if state.edit {
-                                    let game = app.games.inner.get_selected_mut().unwrap();
-                                    game.set_savefile_path(path)
-                                } else {
-                                    Games::create_game(
-                                        &mut app.games,
-                                        state.name.as_ref().unwrap(),
-                                        &PathBuf::from(path),
-                                    )
-                                }
-                            );
+                        if let Some(path) = paths.get_selected().cloned() {
+                            let path = Path::new(&path);
+                            let result = if state.edit {
+                                app.set_save_file_path(path)
+                            } else {
+                                app.create_game(path)
+                            };
 
-                            app.mode.select_previous();
+                            match result {
+                                Ok(()) => app.mode.select_previous(),
+                                Err(error) => app.show_error(&error),
+                            }
                         }
                     }
                     GameSelectionCommand::Abort => state.load_presets(),
@@ -254,32 +231,28 @@ fn handle_key_game_creation_mode(key: KeyEvent, app: &mut App) -> bool {
 }
 
 fn handle_key_profile_selection_mode(key: KeyEvent, app: &mut App) -> bool {
-    let Some(profiles) = app.games.get_game_mut().map(|game| &mut game.profiles) else {
-        return false;
-    };
-
     if let Some(command) = KEY_BINDINGS.profile_selection.get(&key) {
         match command {
             ProfileSelectionCommand::Create => app.take_input(Mode::ProfileCreation),
             ProfileSelectionCommand::Rename => {
-                if let Some(profile) = profiles.get_selected() {
-                    let name = profile.name().into_owned();
+                if let Some(profile) =
+                    (app.profiles.selected).and_then(|id| app.library.profile(id).ok())
+                {
+                    let name = profile.name().to_string_lossy().into_owned();
                     app.take_input(Mode::ProfileRenaming);
                     app.footer_input.as_mut().unwrap().set_text(&name);
                 }
             }
-            ProfileSelectionCommand::Delete => {
-                app.prompt_for_confirmation(ConfirmationContext::ProfileDeletion);
-            }
+            ProfileSelectionCommand::Delete => app.confirm_profile_deletion(),
             ProfileSelectionCommand::Select => app.confirm_profile_selection(),
             ProfileSelectionCommand::Abort => abort(app),
         }
     } else if let Some(command) = KEY_BINDINGS.get(&key) {
         match command {
-            Command::OnDown => profiles.next(),
-            Command::OnUp => profiles.previous(),
-            Command::SelectFirst => profiles.select_first(),
-            Command::SelectLast => profiles.select_last(),
+            Command::OnDown => app.profiles.next(),
+            Command::OnUp => app.profiles.previous(),
+            Command::SelectFirst => app.profiles.select_first(),
+            Command::SelectLast => app.profiles.select_last(),
             Command::EnterSearch => app.search_new_pattern(),
             Command::RepeatLastSearch => app.repeat_search(),
             Command::RepeatLastSearchBackward => app.repeat_search_reverse(),
@@ -344,7 +317,7 @@ fn handle_key_confirmation_mode(key: KeyEvent, app: &mut App) -> bool {
     false
 }
 
-pub fn handle_key_fuzzy_mode(key: KeyEvent, fuzzy_finder: &mut FuzzyFinder) {
+pub fn handle_key_fuzzy_mode<T>(key: KeyEvent, fuzzy_finder: &mut FuzzyFinder<T>) {
     let input = &mut fuzzy_finder.input;
 
     match (key.code, key.modifiers) {
@@ -389,23 +362,17 @@ fn complete(app: &mut App) {
             let top_level = *top_level;
             app.submit_input(|app, name| app.create_folder(name, top_level))
         }
-        Mode::GameCreation if app.game_creation.edit => app.submit_input(|app, savefile_path| {
-            let game = app.games.inner.get_selected_mut().unwrap();
-            game.set_savefile_path(savefile_path)
-        }),
+        Mode::GameCreation if app.game_creation.edit => {
+            app.submit_input(|app, path| app.set_save_file_path(Path::new(path)))
+        }
         Mode::GameCreation => app.handle_game_creation(),
-        Mode::GameRenaming => {
-            app.submit_input(|app, new_name| app.games.rename_selected_game(new_name))
+        Mode::GameRenaming => app.submit_input(App::rename_selected_game),
+        Mode::ProfileCreation => app.submit_input(App::create_profile),
+        Mode::ProfileRenaming => app.submit_input(App::rename_selected_profile),
+        Mode::Search(..) => {
+            app.complete_search();
+            Ok(())
         }
-        Mode::ProfileCreation => {
-            app.submit_input(|app, name| app.games.get_game_unchecked_mut().create_profile(name))
-        }
-        Mode::ProfileRenaming => app.submit_input(|app, new_name| {
-            app.games
-                .get_game_unchecked_mut()
-                .rename_selected_profile(new_name)
-        }),
-        Mode::Search(..) => app.complete_search(),
         Mode::Normal
             if app.fuzzy_finder.is_active() && !app.fuzzy_finder.matched.items.is_empty() =>
         {
@@ -416,23 +383,25 @@ fn complete(app: &mut App) {
         _ => Ok(()),
     };
 
-    set_msg_if_error!(app.message, res);
+    if let Err(error) = res {
+        app.show_error(&error);
+    }
 }
 
 fn abort(app: &mut App) {
     match &mut app.mode {
         Mode::GameSelection => {
-            if app.games.get_game().is_none() {
+            if app.library.active_game().is_none() {
                 app.message
                     .set_warning("Can't abort while no game is selected");
-            } else if app.games.get_profile().is_none() {
+            } else if app.shown_profile().is_none() {
                 app.open_profile_window();
             } else {
                 app.mode.select_previous();
             }
         }
         Mode::ProfileSelection => {
-            if app.games.get_profile().is_some() {
+            if app.shown_profile().is_some() {
                 app.mode.select_previous();
             } else {
                 app.message

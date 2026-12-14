@@ -23,9 +23,11 @@ impl Mode {
     pub fn select_previous(&mut self) {
         *self = match self {
             Mode::Confirmation(prompt) => match prompt.context {
-                ConfirmationContext::Deletion | ConfirmationContext::Replacing => Mode::Normal,
-                ConfirmationContext::GameDeletion => Mode::GameSelection,
-                ConfirmationContext::ProfileDeletion => Mode::ProfileSelection,
+                ConfirmationContext::Deletion(_) | ConfirmationContext::Replacing(_) => {
+                    Mode::Normal
+                }
+                ConfirmationContext::GameDeletion(_) => Mode::GameSelection,
+                ConfirmationContext::ProfileDeletion(_) => Mode::ProfileSelection,
             },
             Mode::Search(search_context) => match &search_context {
                 SearchContext::Normal => Mode::Normal,
@@ -56,7 +58,7 @@ impl Mode {
 
     pub fn confirmation_context(&self) -> ConfirmationContext {
         match self {
-            Mode::Confirmation(prompt) => prompt.context,
+            Mode::Confirmation(prompt) => prompt.context.clone(),
             _ => unreachable!(),
         }
     }

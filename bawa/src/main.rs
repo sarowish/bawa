@@ -1,4 +1,6 @@
+use anyhow::Context;
 use bawa::{app, cli, config, ui};
+use bawa_core::{SaveLibrary, default_state_dir};
 use clap_complete::CompleteEnv;
 
 #[tokio::main]
@@ -11,13 +13,14 @@ async fn main() -> anyhow::Result<()> {
         config::set(config::Config::load(&args)?);
     }
 
-    let mut app = app::App::new()?;
+    let state_dir = default_state_dir().context("couldn't find the state directory")?;
+    let mut library = SaveLibrary::open(&state_dir)?;
 
-    if cli::handle_subcommands(&mut app, &args)? {
+    if cli::handle_subcommands(&mut library, &state_dir, &args)? {
         return Ok(());
     }
 
-    let res = app.run().await;
+    let res = app::App::new(library, state_dir).run().await;
     ui::restore();
 
     if let Err(e) = res {

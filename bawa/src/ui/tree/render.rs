@@ -1,10 +1,9 @@
-use super::{state::TreeState, widget::Tree};
-use bawa_core::tree::NodeId;
+use super::{item::NAME_SPAN, state::TreeState, widget::Tree};
+use bawa_core::EntryId;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
     prelude::BlockExt,
-    text::Span,
     widgets::{StatefulWidget, Widget},
 };
 
@@ -50,19 +49,14 @@ impl StatefulWidget for Tree<'_> {
 
             let is_selected = state.selected.filter(|id| *id == item.id).is_some();
 
-            if state.marked.contains(&item.id)
-                && let Some(span) = item
-                    .content
-                    .iter_mut()
-                    .last()
-                    .and_then(|line| line.spans.last_mut())
-            {
-                span.style = self.marked_style;
+            if state.marked.contains(&item.id) {
+                item.content.spans[NAME_SPAN].style = self.marked_style;
             }
 
-            if state.active.filter(|id| *id == item.id).is_some() {
-                item.content
-                    .push_span(Span::styled(" (*)", self.active_style));
+            if item.active
+                && let Some(span) = item.content.spans.get_mut(NAME_SPAN + 1)
+            {
+                span.style = self.active_style;
             }
 
             item.content.render(row_area, buf);
@@ -77,7 +71,7 @@ impl StatefulWidget for Tree<'_> {
 impl Tree<'_> {
     fn get_items_bounds(
         &self,
-        selected: Option<NodeId>,
+        selected: Option<EntryId>,
         offset: usize,
         max_height: usize,
     ) -> (usize, usize) {
@@ -111,49 +105,43 @@ impl Tree<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::tree::{item::TreeItem, state::TreeState, widget::Tree};
-    use bawa_core::tree::NodeId;
+    use crate::{
+        testing::profile_with,
+        ui::tree::{state::TreeState, widget::Tree},
+    };
+    use bawa_core::EntryId;
 
     /// Returns a widget listing four items, and their ids.
-    fn widget_with_four_items() -> (Tree<'static>, Vec<NodeId>) {
-        let mut tree = bawa_core::tree::Tree::default();
-        let root = tree.insert_root("r");
-        let ids: Vec<_> = ["a", "b", "c", "d"]
-            .into_iter()
-            .map(|value| tree.append_value(root, value))
-            .collect();
+    fn widget_with_four_items() -> (Tree<'static>, Vec<EntryId>) {
+        let (_dir, library, profile) = profile_with(&["a", "b", "c", "d"]);
+        let mut state = TreeState::default();
+        state.sync(&library.entries(profile).unwrap());
 
-        let items = ids.iter().map(|&id| TreeItem {
-            content: tree[id].to_string().into(),
-            style: Default::default(),
-            id,
-        });
-
-        (Tree::new(items.collect::<Vec<_>>()), ids)
+        let ids = state.rows.iter().map(|row| row.id).collect();
+        (Tree::new(&state.rows, None), ids)
     }
 
     #[test]
     fn selected_within_view() {
         let (widget, ids) = widget_with_four_items();
-        let mut state = TreeState::default();
-        state.select_unchecked(Some(ids[2]));
+        let selected = Some(ids[2]);
 
-        let (first, last) = widget.get_items_bounds(state.selected, 0, 3);
+        let (first, last) = widget.get_items_bounds(selected, 0, 3);
 
         assert_eq!(first, 0);
         assert_eq!(last, 2);
 
-        let (first, last) = widget.get_items_bounds(state.selected, 0, 2);
+        let (first, last) = widget.get_items_bounds(selected, 0, 2);
 
         assert_eq!(first, 1);
         assert_eq!(last, 2);
 
-        let (first, last) = widget.get_items_bounds(state.selected, 2, 10);
+        let (first, last) = widget.get_items_bounds(selected, 2, 10);
 
         assert_eq!(first, 2);
         assert_eq!(last, 3);
 
-        let (first, last) = widget.get_items_bounds(state.selected, 0, 10);
+        let (first, last) = widget.get_items_bounds(selected, 0, 10);
 
         assert_eq!(first, 0);
         assert_eq!(last, 3);
@@ -162,10 +150,9 @@ mod tests {
     #[test]
     fn selected_lower_than_offset() {
         let (widget, ids) = widget_with_four_items();
-        let mut state = TreeState::default();
-        state.select_unchecked(Some(ids[1]));
+        let selected = Some(ids[1]);
 
-        let (first, last) = widget.get_items_bounds(state.selected, 3, 4);
+        let (first, last) = widget.get_items_bounds(selected, 3, 4);
 
         assert_eq!(first, 1);
         assert_eq!(last, 3);
@@ -174,10 +161,9 @@ mod tests {
     #[test]
     fn selected_higher_than_max_height() {
         let (widget, ids) = widget_with_four_items();
-        let mut state = TreeState::default();
-        state.select_unchecked(Some(ids[2]));
+        let selected = Some(ids[2]);
 
-        let (first, last) = widget.get_items_bounds(state.selected, 0, 2);
+        let (first, last) = widget.get_items_bounds(selected, 0, 2);
 
         assert_eq!(first, 1);
         assert_eq!(last, 2);

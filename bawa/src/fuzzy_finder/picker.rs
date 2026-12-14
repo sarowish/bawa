@@ -1,87 +1,57 @@
-use crate::app::App;
-use anyhow::Result;
-use bawa_core::tree::NodeId;
+//! The items the fuzzy finder lists: saves, labeled by their paths, with
+//! the entries to jump to.
+
+use bawa_core::{Entries, EntryId};
 use nucleo_matcher::Utf32String;
 
-pub struct Local {
-    entries: Vec<(Utf32String, NodeId)>,
+/// Lists the saves of a profile, labeled by their paths.
+pub fn saves(entries: &Entries) -> Vec<(Utf32String, EntryId)> {
+    saves_labeled(entries, |path| path)
 }
 
-impl Local {
-    pub fn new(app: &App) -> Self {
-        let profile = app.games.get_profile().unwrap();
-        let tree = &profile.entries;
+/// Lists the saves of a profile named `profile`, labeled by the profile's
+/// name and their paths, for finding saves in every profile of a game.
+pub fn saves_in_profile(entries: &Entries, profile: &str) -> Vec<(Utf32String, EntryId)> {
+    const MAX_NAME_WIDTH: usize = 20;
 
-        let entries = tree
-            .iter_ids()
-            .filter(|id| tree[*id].is_file())
-            .map(|id| (Utf32String::from(profile.rel_path_to(&tree[id].path)), id))
-            .collect();
+    let mut name = profile.to_owned();
 
-        Self { entries }
+    if name.len() > MAX_NAME_WIDTH {
+        name = format!(
+            "{}...",
+            name.chars().take(MAX_NAME_WIDTH).collect::<String>()
+        );
     }
+
+    saves_labeled(entries, |path| {
+        format!("{name:width$} {path}", width = MAX_NAME_WIDTH + 5)
+    })
 }
 
-impl Picker for Local {
-    fn items(&self) -> Vec<Utf32String> {
-        self.entries.iter().map(|(s, _)| s.clone()).collect()
-    }
-
-    fn jump(&self, idx: usize, app: &mut App) {
-        app.tree_state
-            .select(Some(self.entries[idx].1), app.games.get_entries().unwrap());
-    }
+fn saves_labeled(
+    entries: &Entries,
+    label: impl Fn(String) -> String,
+) -> Vec<(Utf32String, EntryId)> {
+    (entries.iter())
+        .filter(|id| entries.get(*id).is_some_and(|entry| !entry.is_folder()))
+        .map(|id| (Utf32String::from(label(display_path(entries, id))), id))
+        .collect()
 }
 
-pub struct Global {
-    entries: Vec<(Utf32String, (usize, NodeId))>,
-}
-
-impl Global {
-    pub fn new(app: &mut App) -> Result<Self> {
-        let mut entries = Vec::new();
-
-        for (idx, profile) in app.games.get_profiles_mut().items.iter_mut().enumerate() {
-            profile.load_entries()?;
-            let tree = &profile.entries;
-
-            entries.extend(tree.iter_ids().filter(|id| tree[*id].is_file()).map(|id| {
-                const MAX_NAME_WIDTH: usize = 20;
-                let path = profile.rel_path_to(&tree[id].path);
-                let mut name = profile.name().into_owned();
-
-                if name.len() > MAX_NAME_WIDTH {
-                    name = format!(
-                        "{}...",
-                        name.chars().take(MAX_NAME_WIDTH).collect::<String>()
-                    );
-                }
-
-                let formatted = format!("{:width$} {}", name, path, width = MAX_NAME_WIDTH + 5);
-
-                (Utf32String::from(formatted), (idx, id))
-            }));
-        }
-
-        Ok(Self { entries })
-    }
-}
-
-impl Picker for Global {
-    fn items(&self) -> Vec<Utf32String> {
-        self.entries.iter().map(|(s, _)| s.clone()).collect()
+/// Returns the entry's path relative to its profile's folder, joined with
+/// `/`, with names that aren't valid UTF-8 written lossily.
+pub fn display_path(entries: &Entries, id: EntryId) -> String {
+    if let Some(path) = entries.relative_path(id) {
+        return path;
     }
 
-    fn jump(&self, idx: usize, app: &mut App) {
-        let (profile_idx, node_id) = self.entries[idx].1;
-        app.games.get_profiles_mut().state.select(Some(profile_idx));
-        app.confirm_profile_selection();
-        app.tree_state
-            .select(Some(node_id), app.games.get_entries().unwrap());
-    }
-}
+    let mut ids: Vec<EntryId> = entries.ancestors(id).collect();
+    ids.reverse();
+    ids.push(id);
 
-pub trait Picker {
-    fn items(&self) -> Vec<Utf32String>;
-    fn jump(&self, idx: usize, app: &mut App);
+    (ids.into_iter())
+        .filter_map(|id| entries.get(id))
+        .map(|entry| entry.name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }

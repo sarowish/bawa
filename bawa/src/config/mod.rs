@@ -6,7 +6,6 @@ use self::{
     keys::{KeyBindings, UserKeyBindings},
     options::{Options, UserOptions},
 };
-use crate::utils;
 use anyhow::{Context, Result};
 use clap::ArgMatches;
 use serde::Deserialize;
@@ -69,7 +68,7 @@ impl Config {
 
         let (path, is_default_path) = match args.get_one::<PathBuf>("config") {
             Some(path) => (path.to_owned(), false),
-            None => (utils::get_config_dir()?.join(CONFIG_FILE), true),
+            None => (config_dir()?.join(CONFIG_FILE), true),
         };
 
         let contents = match fs::read_to_string(&path) {
@@ -107,6 +106,12 @@ impl MergeConfig for Config {
 
         Ok(())
     }
+}
+
+/// The folder the configuration file is read from by default.
+fn config_dir() -> Result<PathBuf> {
+    let dir = dirs::config_dir().context("Couldn't find config directory")?;
+    Ok(dir.join(env!("CARGO_PKG_NAME")))
 }
 
 trait MergeConfig {

@@ -1,124 +1,134 @@
 use crate::{
     config::{OPTIONS, options},
-    entry::{Entry, EntryTree},
     event::Event,
     fuzzy_finder::{
         FuzzyFinder,
-        picker::{Global, Local},
+        picker::{self, display_path},
     },
-    game::{
-        Games,
-        creation::{CreatingGame, Step},
-        profile::Profile,
-    },
+    game_creation::{CreatingGame, Step},
     help::Help,
     input::{self, Input, Mode},
-    message::{Message, set_msg_if_error},
+    message::{self, Kind as MessageKind, Message, describe, is_warning},
     search::Search,
     ui::{
         self,
         confirmation::{Context as ConfirmationContext, Prompt},
         tree::TreeState,
     },
-    utils,
-    watcher::{
-        Context as EventContext, FileSystemEvent, HandleFileSystemEvent, Kind as EventKind, Watcher,
-    },
 };
-use anyhow::Result;
-use bawa_core::tree::{Node, NodeId, Tree};
+use bawa_core::{
+    Change, Entries, Entry, EntryId, EntryRef, Error, Game, GameId, LoadOrigin, Parent, Position,
+    Profile, ProfileId, Result, SaveLibrary,
+};
 use crossterm::event::{Event as CrosstermEvent, EventStream};
 use futures::StreamExt;
 use ratatui::widgets::ListState;
-use std::path::{Path, PathBuf};
-use thiserror::Error;
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use std::{
+    collections::HashMap,
+    iter::successors,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-#[derive(Debug, Error)]
-pub enum SaveFileError {
-    #[error("no profile is selected")]
-    MissingProfile,
-
-    #[error("no save file path is configured")]
-    MissingSaveFilePath,
-
-    #[error("no active save file exists for the selected profile")]
-    MissingActiveSaveFile,
-
-    #[error("the selected profile contains no save files")]
-    NoSaveFiles,
-
-    #[error("failed to copy save file: {0}")]
-    Copy(#[from] std::io::Error),
-
-    #[error("failed to update the active save file: {0}")]
-    UpdateActive(#[from] anyhow::Error),
-}
+/// How long to wait before catching up again after another process kept
+/// the state directory locked for too long. The wait doubles after each
+/// failed try, up to [`LAST_RETRY`].
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const LAST_RETRY: Duration = Duration::from_secs(30);
 
 pub struct App {
-    pub games: Games,
-    pub tree_state: TreeState,
+    pub library: SaveLibrary,
+    /// The state directory the library was opened at.
+    state_dir: PathBuf,
+    /// The tree of each profile shown since the library was opened, so
+    /// switching back to one keeps what was selected, marked and expanded.
+    pub trees: HashMap<ProfileId, TreeState>,
+    /// The game selected in the game window.
+    pub games: ListSelection<GameId>,
+    /// The profile selected in the profile window, among the profiles of the
+    /// active game.
+    pub profiles: ListSelection<ProfileId>,
+    /// The game `profiles` lists the profiles of.
+    profiles_game: Option<GameId>,
     pub footer_input: Option<Input>,
     pub mode: Mode,
     pub help: Help,
     pub message: Message,
     pub search: Search,
-    pub fuzzy_finder: FuzzyFinder,
+    pub fuzzy_finder: FuzzyFinder<EntryId>,
     pub game_creation: CreatingGame,
-    pub watcher: Watcher,
-    pending_move: Option<HandleMove>,
+    /// How long to wait before catching up again if another process keeps
+    /// the state directory locked.
+    retry_delay: Duration,
+    tx: UnboundedSender<Event>,
     rx: UnboundedReceiver<Event>,
 }
 
 impl App {
-    pub fn new() -> Result<Self> {
+    /// Starts the TUI on `library`, opened at `state_dir`, reading its active
+    /// game and profile.
+    pub fn new(mut library: SaveLibrary, state_dir: PathBuf) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let read = library.read_active();
+
         let mut app = Self {
             message: Message::new(tx.clone()),
-            games: Games::new()?,
-            tree_state: TreeState::default(),
+            library,
+            state_dir,
+            trees: HashMap::new(),
+            games: ListSelection::default(),
+            profiles: ListSelection::default(),
+            profiles_game: None,
             footer_input: None,
             mode: Mode::Normal,
             help: Help::default(),
             search: Search::default(),
             fuzzy_finder: FuzzyFinder::default(),
             game_creation: CreatingGame::default(),
-            watcher: Watcher::new(tx)?,
-            pending_move: None,
+            retry_delay: FIRST_RETRY,
+            tx,
             rx,
         };
 
-        if app.games.get_profile().is_some() {
-            app.setup_state();
-        } else {
-            app.open_game_window();
+        if let Err(error) = read {
+            app.show_error(&error);
+        } else if let [first, rest @ ..] = app.library.problems() {
+            let mut text = message::describe_problem(first, &app.state_dir);
+
+            if !rest.is_empty() {
+                text.push_str(&format!(" (and {} more)", rest.len()));
+            }
+
+            app.message.set_warning(&text);
         }
 
-        Ok(app)
+        // Problems found so far were just shown, so only later ones are.
+        app.library.track_changes(true);
+        app.sync();
+
+        app
     }
 
-    pub async fn run(mut self) -> Result<()> {
+    pub async fn run(mut self) -> anyhow::Result<()> {
         let mut terminal = ui::init();
         let mut term_events = EventStream::new();
 
+        self.watch();
         self.auto_mark_save_file();
-        self.watcher.watch_non_recursive(&utils::get_state_dir()?);
-
-        if let Some(game) = self.games.get_game() {
-            self.watcher.watch_non_recursive(&game.path);
-
-            if let Some(profile) = self.games.get_profile() {
-                self.watcher.watch_recursive(&profile.path);
-            }
-        }
 
         loop {
+            self.sync();
             terminal.draw(|f| ui::draw(f, &mut self))?;
 
             let event = tokio::select! {
                 Some(Ok(term_event)) = term_events.next() => Event::Crossterm(term_event),
                 Some(event) = self.rx.recv() => event,
             };
+
+            let shown_before = (self.library.active_game(), self.shown_profile());
+            let generation = self.message.generation();
+            let outside = matches!(event, Event::LibraryChanged);
 
             match event {
                 Event::Crossterm(term_event) => {
@@ -128,90 +138,302 @@ impl App {
                         break;
                     }
                 }
-                Event::FileSystem(event) => {
-                    let Some(event) = self.watcher.handle_event(event) else {
-                        continue;
-                    };
-
-                    let res = match event.context {
-                        EventContext::Game => self.on_game_event(&event),
-                        EventContext::Profile => self.on_profile_event(&event),
-                        EventContext::Entry => self.handle_file_system_event(&event),
-                    };
-
-                    set_msg_if_error!(self.message, res);
-                }
+                Event::LibraryChanged => self.catch_up(),
                 Event::ClearMessage => self.message.clear(),
             }
+
+            self.show_changes(outside, shown_before, generation);
         }
 
         Ok(())
     }
 
-    fn on_game_event(&mut self, event: &FileSystemEvent) -> Result<()> {
-        self.games.handle_file_system_event(event)?;
+    /// Starts watching the library, so changes other processes make reach
+    /// it. Without the watch, the TUI keeps working, but only sees them when
+    /// it reads what changed again.
+    fn watch(&mut self) {
+        let tx = self.tx.clone();
+        // The receiver may be gone when the watch calls this one last time.
+        let result = self.library.watch(move || {
+            let _ = tx.send(Event::LibraryChanged);
+        });
+        self.show_result(result);
+    }
 
-        match self.games.get_game() {
-            Some(game) => match &event.kind {
-                EventKind::Rename(new_path) if *new_path == game.path => {
-                    self.watcher.watch_non_recursive(new_path);
+    fn catch_up(&mut self) {
+        match self.library.catch_up() {
+            Ok(()) => self.retry_delay = FIRST_RETRY,
+            Err(error @ Error::Busy) => {
+                self.show_error(&error);
+                self.retry_catch_up();
+            }
+            Err(error) => {
+                self.retry_delay = FIRST_RETRY;
+                self.show_error(&error);
+            }
+        }
+    }
 
-                    for profile in &game.profiles.items {
-                        self.watcher.watch_non_recursive(&profile.path);
-                    }
+    /// Catches up again after the retry delay, which then doubles. The
+    /// watch doesn't wake the TUI again for changes it found but couldn't
+    /// hand over.
+    fn retry_catch_up(&mut self) {
+        let (tx, delay) = (self.tx.clone(), self.retry_delay);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(Event::LibraryChanged);
+        });
+
+        self.retry_delay = (delay * 2).min(LAST_RETRY);
+    }
+
+    /// Brings what the TUI shows and selects up to date with the library.
+    /// Runs after every event, whatever changed the library: the TUI's own
+    /// operations, or catching up with other processes.
+    ///
+    /// Reads the active game and profile if they weren't, updates the trees
+    /// and the selections in the game and profile windows, and opens the
+    /// game or profile window if there's no active game or profile.
+    pub fn sync(&mut self) {
+        self.read_shown();
+
+        let library = &self.library;
+        self.trees.retain(|id, tree| {
+            library
+                .entries(*id)
+                .map(|entries| tree.sync(&entries))
+                .is_ok()
+        });
+
+        if let Some(profile) = self.shown_profile()
+            && let Ok(entries) = self.library.entries(profile)
+        {
+            (self.trees)
+                .entry(profile)
+                .or_insert_with(|| TreeState::new(&entries));
+        }
+
+        self.games.sync(self.library.games().map(Game::id));
+
+        let active_game = self.library.active_game();
+
+        if self.profiles_game != active_game {
+            self.profiles = ListSelection::default();
+            self.profiles.selected = self.shown_profile();
+            self.profiles_game = active_game;
+        }
+
+        let profiles = active_game
+            .and_then(|game| self.library.game(game).ok()?.profiles())
+            .into_iter()
+            .flatten()
+            .map(Profile::id);
+        self.profiles.sync(profiles);
+
+        if active_game.is_none() {
+            if !self.is_in_game_window() {
+                self.open_game_window();
+            }
+        } else if self.shown_profile().is_none()
+            && !self.is_in_game_window()
+            && !self.is_in_profile_window()
+        {
+            self.open_profile_window();
+        }
+    }
+
+    /// Reads the active game and its active profile, if they weren't read,
+    /// such as after another process made them active.
+    fn read_shown(&mut self) {
+        let Some(game) = self.library.active_game() else {
+            return;
+        };
+
+        if self
+            .library
+            .game(game)
+            .is_ok_and(|game| game.profiles().is_none())
+            && let Err(error) = self.library.read_game(game)
+        {
+            return self.show_error(&error);
+        }
+
+        if let Some(profile) = self.shown_profile()
+            && self.library.profile(profile).is_ok_and(|p| !p.is_read())
+            && let Err(error) = self.library.read_profile(profile)
+        {
+            self.show_error(&error);
+        }
+    }
+
+    /// Shows a message for the changes the library collected while the last
+    /// event was handled: saves other libraries loaded, problems found, and,
+    /// if the event was catching up with other processes (`outside`), the
+    /// game or profile shown before (`shown_before`) being removed or
+    /// replaced. Messages set while handling the event, since the message's
+    /// `generation`, other than plain information, stay.
+    fn show_changes(
+        &mut self,
+        outside: bool,
+        shown_before: (Option<GameId>, Option<ProfileId>),
+        generation: u64,
+    ) {
+        let changes: Vec<Change> = self.library.drain_changes().collect();
+        let shown = self.shown_profile();
+        let mut notice: Option<(MessageKind, String)> = None;
+
+        // A warning isn't replaced by information about the same event.
+        let mut note = |kind: MessageKind, text: String| {
+            let keeps = notice
+                .as_ref()
+                .is_some_and(|(noted, _)| *noted != MessageKind::Info && kind == MessageKind::Info);
+
+            if !keeps {
+                notice = Some((kind, text));
+            }
+        };
+
+        if outside
+            && shown != shown_before.1
+            && let Some(profile) = shown.and_then(|id| self.library.profile(id).ok())
+            && let Ok(game) = self.library.game(profile.game())
+        {
+            note(
+                MessageKind::Info,
+                format!(
+                    "the active profile changed to {} [{}]",
+                    profile.name().to_string_lossy(),
+                    game.name().to_string_lossy()
+                ),
+            );
+        }
+
+        for change in &changes {
+            match change {
+                Change::SaveLoaded {
+                    save,
+                    origin: LoadOrigin::Observed,
+                } => note(MessageKind::Info, self.loaded(save)),
+                Change::ProblemFound(problem) => note(
+                    MessageKind::Warning,
+                    message::describe_problem(problem, &self.state_dir),
+                ),
+                Change::GameRemoved(game) if outside && Some(game.id) == shown_before.0 => note(
+                    MessageKind::Warning,
+                    format!("the game {} was removed", game.name.to_string_lossy()),
+                ),
+                Change::ProfileRemoved(profile)
+                    if outside && Some(profile.id) == shown_before.1 =>
+                {
+                    note(
+                        MessageKind::Warning,
+                        format!("the profile {} was removed", profile.name.to_string_lossy()),
+                    );
                 }
                 _ => (),
-            },
-            // Opening the game window resets what's open in it, such as an
-            // input, so only open it if it isn't already.
-            None if !self.is_in_game_window() => self.open_game_window(),
-            None => (),
-        }
-
-        Ok(())
-    }
-
-    fn is_in_game_window(&self) -> bool {
-        self.mode.is_game_selection()
-            || matches!(
-                &self.mode,
-                Mode::Confirmation(prompt) if matches!(prompt.context, ConfirmationContext::GameDeletion)
-            )
-    }
-
-    fn on_profile_event(&mut self, event: &FileSystemEvent) -> Result<()> {
-        if let Some(game) = self.games.get_game_mut() {
-            game.handle_file_system_event(event)?;
-
-            match game.get_profile() {
-                Some(profile) => match &event.kind {
-                    EventKind::Rename(new_path) if *new_path == profile.path => {
-                        self.watcher.watch_recursive(new_path);
-                    }
-                    _ => (),
-                },
-                None => self.open_profile_window(),
             }
         }
 
-        Ok(())
+        if let Some((kind, text)) = notice
+            && !(self.message.generation() != generation && self.message.kind != MessageKind::Info)
+        {
+            self.message.set(kind, &text);
+        }
     }
 
-    fn setup_state(&mut self) {
-        let profile = self.games.get_profile();
-        let active_path = profile.and_then(Profile::get_active_save_file);
+    /// Describes the loading of `save`, naming its profile if it isn't the
+    /// one shown.
+    fn loaded(&self, save: &EntryRef) -> String {
+        let path = (save.relative_path.clone())
+            .unwrap_or_else(|| save.name.to_string_lossy().into_owned());
+        let profile = save.id.profile();
 
-        if let Some(entries) = profile.map(|profile| &profile.entries) {
-            self.tree_state = TreeState::default();
-
-            for id in entries.iter_ids() {
-                if matches!(active_path, Some(ref path) if entries[id].path == *path) {
-                    self.tree_state.active = Some(id);
-                }
+        match self.library.profile(profile) {
+            Ok(profile) if Some(profile.id()) != self.shown_profile() => {
+                format!("Loaded {path} from {}", profile.name().to_string_lossy())
             }
-
-            self.tree_state.select_first(entries);
+            _ => format!("Loaded {path}"),
         }
+    }
+
+    pub fn show_error(&mut self, error: &Error) {
+        let text = describe(error, &self.state_dir);
+
+        if is_warning(error) {
+            self.message.set_warning(&text);
+        } else {
+            self.message.set_error(&text);
+        }
+    }
+
+    pub fn show_result(&mut self, result: Result<()>) {
+        if let Err(error) = result {
+            self.show_error(&error);
+        }
+    }
+
+    /// The active game's active profile, whose tree is shown.
+    pub fn shown_profile(&self) -> Option<ProfileId> {
+        let game = self.library.game(self.library.active_game()?).ok()?;
+        game.active_profile()
+    }
+
+    /// The entries of the profile shown, if it was read.
+    pub fn entries(&self) -> Option<Entries<'_>> {
+        self.library.entries(self.shown_profile()?).ok()
+    }
+
+    /// The tree of the profile shown.
+    pub fn tree(&self) -> Option<&TreeState> {
+        self.trees.get(&self.shown_profile()?)
+    }
+
+    pub fn tree_mut(&mut self) -> Option<&mut TreeState> {
+        let profile = self.shown_profile()?;
+        self.trees.get_mut(&profile)
+    }
+
+    /// The entries of the profile shown, and its tree.
+    fn view(&mut self) -> Option<(Entries<'_>, &mut TreeState)> {
+        let profile = self.shown_profile()?;
+        let entries = self.library.entries(profile).ok()?;
+        Some((entries, self.trees.get_mut(&profile)?))
+    }
+
+    /// The entry selected in the tree.
+    pub fn selected(&self) -> Option<EntryId> {
+        self.tree()?.selected
+    }
+
+    pub fn selected_entry(&self) -> Option<&Entry> {
+        let profile = self.shown_profile()?;
+        self.library.entries(profile).ok()?.get(self.selected()?)
+    }
+
+    /// The save selected in the tree, if a save is selected.
+    fn selected_save(&self) -> Option<EntryId> {
+        self.selected_entry()
+            .filter(|entry| !entry.is_folder())
+            .and(self.selected())
+    }
+
+    /// The names of the games, in the order the game window lists them.
+    pub fn game_names(&self) -> Vec<String> {
+        (self.library.games())
+            .map(|game| game.name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The names of the active game's profiles, in the order the profile
+    /// window lists them.
+    pub fn profile_names(&self) -> Vec<String> {
+        (self.library.active_game())
+            .and_then(|game| self.library.game(game).ok()?.profiles())
+            .into_iter()
+            .flatten()
+            .map(|profile| profile.name().to_string_lossy().into_owned())
+            .collect()
     }
 
     pub fn open_game_window(&mut self) {
@@ -226,55 +448,94 @@ impl App {
         self.mode = Mode::ProfileSelection;
     }
 
+    fn is_in_game_window(&self) -> bool {
+        self.mode.is_game_selection()
+            || matches!(
+                &self.mode,
+                Mode::Confirmation(prompt) if matches!(prompt.context, ConfirmationContext::GameDeletion(_))
+            )
+    }
+
+    fn is_in_profile_window(&self) -> bool {
+        self.mode.is_profile_selection()
+            || matches!(
+                &self.mode,
+                Mode::Confirmation(prompt) if matches!(prompt.context, ConfirmationContext::ProfileDeletion(_))
+            )
+    }
+
+    /// Makes the game selected in the game window the active one, and opens
+    /// its profile window if it has no active profile.
     pub fn confirm_game_selection(&mut self) {
-        let previous_game_path = self.games.get_game().map(|profile| profile.path.clone());
-        let previous_profile_path = self.games.get_profile().map(|profile| profile.path.clone());
+        let Some(game) = self.games.selected else {
+            return;
+        };
 
-        if let Ok(selected_new_game) = self.games.select_game() {
-            let profile_selected = self.games.get_profile().is_some();
+        if self.library.active_game() != Some(game) {
+            let result =
+                (self.library.set_active_game(game)).and_then(|()| self.library.read_game(game));
 
-            if selected_new_game {
-                self.watcher
-                    .watch_non_recursive(&self.games.get_game().unwrap().path);
-
-                if let Some(path) = previous_game_path {
-                    self.watcher
-                        .unwatch(&path)
-                        .expect("This path should've been watched.");
-                }
-
-                if profile_selected {
-                    self.on_profile_change(previous_profile_path);
-                }
+            if let Err(error) = result {
+                return self.show_error(&error);
             }
+        }
 
-            if !profile_selected {
-                return self.open_profile_window();
-            }
+        self.sync();
 
+        if self.shown_profile().is_some() {
             self.mode = Mode::Normal;
+            self.auto_mark_save_file();
+        } else {
+            self.open_profile_window();
         }
     }
 
     pub fn handle_game_creation(&mut self) -> Result<()> {
-        let state = &mut self.game_creation;
-
-        match &state.step {
+        match &self.game_creation.step {
             Step::EnterName => {
-                // Check the name before asking for the path, so it can be fixed
-                // in its own input.
-                Games::new_game_path(&self.footer_input.as_ref().unwrap().text)?;
-                state.name = self.footer_input.take().map(|input| input.text);
+                let name = self.footer_input.as_ref().unwrap().text.clone();
+                // Checked before asking for the path, so it can be fixed in
+                // its own input.
+                self.check_new_game_name(&name)?;
+                self.game_creation.name = Some(name);
+                self.footer_input = None;
                 self.choose_save_file_path();
             }
-            Step::EnterPath => self.submit_input(|app, path| {
-                let name = app.game_creation.name.as_ref().unwrap();
-                Games::create_game(&mut app.games, name, Path::new(path))
-            })?,
+            Step::EnterPath => self.submit_input(|app, path| app.create_game(Path::new(path)))?,
             _ => unreachable!(),
         }
 
         Ok(())
+    }
+
+    /// Checks that a new game can be named `name`.
+    fn check_new_game_name(&self, name: &str) -> Result<()> {
+        bawa_core::validate_name(name)?;
+
+        match self.library.game_by_name(name) {
+            Some(_) => Err(Error::NameTaken {
+                path: self.state_dir.join(name),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Creates the game named in the game creation wizard, and selects it in
+    /// the game window.
+    pub fn create_game(&mut self, save_file_path: &Path) -> Result<()> {
+        let name = self.game_creation.name.clone().unwrap_or_default();
+        let game = self.library.create_game(&name, save_file_path)?;
+        self.games.select(game);
+
+        Ok(())
+    }
+
+    /// Sets the save file path of the game selected in the game window.
+    pub fn set_save_file_path(&mut self, path: &Path) -> Result<()> {
+        match self.games.selected {
+            Some(game) => self.library.set_save_file_path(game, path),
+            None => Ok(()),
+        }
     }
 
     /// Starts choosing the game's save-file path: between a preset and
@@ -291,21 +552,21 @@ impl App {
     /// when editing it.
     pub fn enter_save_file_path(&mut self) {
         let mut input = Input::new("Path: ");
+        self.message.clear();
 
-        if self.game_creation.edit {
-            input.set_text(
-                &self
-                    .games
-                    .inner
-                    .get_selected()
-                    .and_then(|game| game.savefile_path.clone())
-                    .unwrap_or_default()
-                    .to_string_lossy(),
-            );
+        if self.game_creation.edit
+            && let Some(game) = self.games.selected
+        {
+            // A game's save file path is only known once it's read.
+            let read = self.library.read_game(game);
+            self.show_result(read);
+
+            if let Some(path) = (self.library.game(game).ok()).and_then(Game::save_file_path) {
+                input.set_text(&path.to_string_lossy());
+            }
         }
 
         self.footer_input = Some(input);
-        self.message.clear();
         self.game_creation.step = Step::EnterPath;
     }
 
@@ -324,79 +585,115 @@ impl App {
         }
     }
 
-    pub fn confirm_profile_selection(&mut self) {
-        let old_path = self.games.get_profile().map(|profile| profile.path.clone());
+    pub fn rename_selected_game(&mut self, name: &str) -> Result<()> {
+        match self.games.selected {
+            Some(game) => self.library.rename_game(game, name),
+            None => Ok(()),
+        }
+    }
 
-        let Some(game) = self.games.get_game_mut() else {
+    /// Creates a profile in the active game, and selects it in the profile
+    /// window.
+    pub fn create_profile(&mut self, name: &str) -> Result<()> {
+        let Some(game) = self.library.active_game() else {
+            return Ok(());
+        };
+
+        let profile = self.library.create_profile(game, name)?;
+        self.profiles.select(profile);
+
+        Ok(())
+    }
+
+    pub fn rename_selected_profile(&mut self, name: &str) -> Result<()> {
+        match self.profiles.selected {
+            Some(profile) => self.library.rename_profile(profile, name),
+            None => Ok(()),
+        }
+    }
+
+    /// Makes the profile selected in the profile window its game's active
+    /// one, and shows it.
+    pub fn confirm_profile_selection(&mut self) {
+        let Some(profile) = self.profiles.selected else {
             return;
         };
 
-        if let Ok(selected_new_profile) = game.select_profile() {
-            if selected_new_profile {
-                self.on_profile_change(old_path);
+        if self.shown_profile() != Some(profile) {
+            let result = (self.library.set_active_profile(profile))
+                .and_then(|()| self.library.read_profile(profile));
+
+            if let Err(error) = result {
+                return self.show_error(&error);
             }
-            self.mode = Mode::Normal;
         }
-    }
 
-    pub fn on_profile_change(&mut self, previous_profile_path: Option<PathBuf>) {
-        self.setup_state();
+        self.mode = Mode::Normal;
+        self.sync();
         self.auto_mark_save_file();
-        self.watcher
-            .watch_recursive(&self.games.get_profile().unwrap().path);
-
-        if let Some(path) = previous_profile_path {
-            self.watcher
-                .unwatch(&path)
-                .expect("This path should've been watched.");
-        }
     }
 
-    pub fn on_confirmation(&mut self) {
-        let res = match self.mode.confirmation_context() {
-            ConfirmationContext::Deletion => self.delete_selected_entry(),
-            ConfirmationContext::Replacing => self.replace_save_file(),
-            ConfirmationContext::GameDeletion => self.games.delete_selected_game(),
-            ConfirmationContext::ProfileDeletion => self
-                .games
-                .get_game_unchecked_mut()
-                .delete_selected_profile(),
+    /// Asks to confirm deleting the marked entries, or the selected one if
+    /// none is marked.
+    pub fn confirm_deletion(&mut self) {
+        let Some((entries, tree)) = self.view() else {
+            return;
         };
 
+        let ids: Vec<EntryId> = if tree.marked.is_empty() {
+            tree.selected.into_iter().collect()
+        } else {
+            (entries.iter())
+                .filter(|id| tree.marked.contains(id))
+                .collect()
+        };
+
+        if !ids.is_empty() {
+            self.prompt(ConfirmationContext::Deletion(ids));
+        }
+    }
+
+    /// Asks to confirm replacing the selected save with the game's save file.
+    pub fn confirm_replacing(&mut self) {
+        if let Some(save) = self.selected_save() {
+            self.prompt(ConfirmationContext::Replacing(save));
+        }
+    }
+
+    pub fn confirm_game_deletion(&mut self) {
+        if let Some(game) = self.games.selected {
+            self.prompt(ConfirmationContext::GameDeletion(game));
+        }
+    }
+
+    pub fn confirm_profile_deletion(&mut self) {
+        if let Some(profile) = self.profiles.selected {
+            self.prompt(ConfirmationContext::ProfileDeletion(profile));
+        }
+    }
+
+    fn prompt(&mut self, context: ConfirmationContext) {
+        self.mode = Mode::Confirmation(Prompt::new(self, context));
+    }
+
+    /// Does what the prompt asked to confirm, to what it showed.
+    pub fn on_confirmation(&mut self) {
+        let context = self.mode.confirmation_context();
         self.mode.select_previous();
 
-        set_msg_if_error!(self.message, res);
-    }
-
-    pub fn prompt_for_confirmation(&mut self, context: ConfirmationContext) {
-        match context {
-            ConfirmationContext::Deletion if self.tree_state.selected.is_none() => {}
-            ConfirmationContext::Replacing if matches!(self.selected_entry(), Some(entry) if entry.is_folder()) =>
-                {}
-            ConfirmationContext::GameDeletion if self.games.inner.state.selected().is_none() => {}
-            ConfirmationContext::ProfileDeletion
-                if self.games.get_profiles().state.selected().is_none() => {}
-            _ => self.mode = Mode::Confirmation(Prompt::new(self, context)),
-        }
-    }
-
-    pub fn selected_entry(&self) -> Option<&Node<Entry>> {
-        self.tree_state
-            .selected
-            .and_then(|id| self.games.get_entries().and_then(|entries| entries.get(id)))
-    }
-
-    pub fn delete_selected_entry(&mut self) -> Result<()> {
-        if !self.tree_state.marked.is_empty() {
-            let entries = self.games.get_entries().unwrap();
-            for id in self.tree_state.marked.drain() {
-                entries[id].delete()?;
+        let result = match context {
+            ConfirmationContext::Deletion(ids) => {
+                if let Some(tree) = self.tree_mut() {
+                    tree.marked.clear();
+                }
+                self.library.delete_entries(ids)
             }
-        } else if let Some(entry) = self.selected_entry() {
-            entry.delete()?;
-        }
+            ConfirmationContext::Replacing(save) => self.library.replace_save(save),
+            ConfirmationContext::GameDeletion(game) => self.library.delete_game(game),
+            ConfirmationContext::ProfileDeletion(profile) => self.library.delete_profile(profile),
+        };
 
-        Ok(())
+        self.show_result(result);
     }
 
     pub fn take_input(&mut self, mode: Mode) {
@@ -428,23 +725,39 @@ impl App {
         self.footer_input = None;
     }
 
-    pub fn context_node_id(&self, top_level: bool) -> NodeId {
-        let entries = self.games.get_entries().unwrap();
+    /// Where new entries go: the selected folder, the folder of the selected
+    /// save, or the top level if `top_level` or nothing is selected. `None` if
+    /// no profile is shown.
+    fn context_parent(&self, top_level: bool) -> Option<Parent> {
+        let profile = self.shown_profile()?;
+        let top = Parent::Profile(profile);
 
-        (!top_level)
-            .then_some(self.tree_state.selected.and_then(|id| entries.context(id)))
-            .flatten()
-            .or(entries.root())
-            .expect("loaded entries have a root")
+        let Some(selected) = self.selected().filter(|_| !top_level) else {
+            return Some(top);
+        };
+
+        let entries = self.entries()?;
+
+        Some(if entries.get(selected)?.is_folder() {
+            Parent::Folder(selected)
+        } else {
+            entries.parent(selected).map_or(top, Parent::Folder)
+        })
     }
 
-    pub fn create_folder(&mut self, file_name: &str, top_level: bool) -> Result<()> {
-        utils::validate_name(file_name)?;
-        let id = self.context_node_id(top_level);
-        let path = self.games.get_entries().unwrap()[id].path.join(file_name);
-        utils::check_for_dup(&path)?;
-        std::fs::create_dir(&path)?;
-        self.tree_state.expanded.insert(id);
+    /// Selects `id` in the shown profile's tree. If it's inside collapsed
+    /// folders, the next [`sync`](Self::sync) expands them so it's shown.
+    fn select_entry(&mut self, id: EntryId) {
+        if let Some(tree) = self.tree_mut() {
+            tree.selected = Some(id);
+        }
+    }
+
+    pub fn create_folder(&mut self, name: &str, top_level: bool) -> Result<()> {
+        if let Some(parent) = self.context_parent(top_level) {
+            let folder = self.library.create_folder(Position::Last(parent), name)?;
+            self.select_entry(folder);
+        }
 
         Ok(())
     }
@@ -484,512 +797,461 @@ impl App {
         }
     }
 
-    pub fn rename_selected_entry(&mut self, new_name: &str) -> Result<()> {
-        utils::validate_name(new_name)?;
-
-        let entry = self.selected_entry().unwrap();
-        let old_path = &entry.path;
-        let mut new_path = old_path.to_owned();
-        new_path.set_file_name(new_name);
-
-        utils::rename(old_path, &new_path)
+    pub fn rename_selected_entry(&mut self, name: &str) -> Result<()> {
+        match self.selected() {
+            Some(id) => self.library.rename_entry(id, name),
+            None => Ok(()),
+        }
     }
 
+    /// Moves the marked entries next to the selected entry: into it, first,
+    /// if it's a folder, and else after it. With `top_level`, they go after
+    /// the selected entry's top-level folder instead, or after the entry if
+    /// it's at the top level itself.
     pub fn move_entries(&mut self, top_level: bool) {
-        if self.tree_state.marked.is_empty() {
+        let Some((entries, tree)) = self.view() else {
             return;
-        }
-
-        let Some(selected) = self.tree_state.selected else {
+        };
+        let Some(selected) = tree.selected.filter(|_| !tree.marked.is_empty()) else {
             return;
         };
 
-        let context_id = self.context_node_id(top_level);
-        let mut moved_outside: u32 = 0;
-        let mut moved_in = false;
-        let mut fail = false;
-
-        let profile = self.games.get_profile_mut().unwrap();
-        let entries = &mut profile.entries;
-        let base_path = entries[context_id].path.clone();
-
-        // Marked entries go after the anchor: the selected entry, or its
-        // top-level ancestor when moving them to the top level. When the
-        // anchor is a folder they're moved into, they go first in it instead.
-        let (anchor, method): (NodeId, MoveMethod) = if top_level {
-            let ancestor = entries
-                .ancestors(selected)
-                .take_while(|id| Some(*id) != entries.root())
-                .last();
-            (ancestor.unwrap_or(selected), Tree::insert_after)
-        } else if entries[selected].is_folder() {
-            (selected, Tree::prepend)
+        let to = if top_level {
+            Position::After(entries.ancestors(selected).last().unwrap_or(selected))
+        } else if entries.get(selected).is_some_and(Entry::is_folder) {
+            tree.expanded.insert(selected);
+            Position::First(Parent::Folder(selected))
         } else {
-            (selected, Tree::insert_after)
+            Position::After(selected)
         };
 
-        for id in self.tree_state.marked.drain() {
-            let entry = &entries[id];
-            let new_path = base_path.join(entry.name());
+        let marked: Vec<EntryId> = tree.marked.drain().collect();
 
-            if entry.path == new_path {
-                // Moving the anchor next to itself would leave it where it is.
-                if id != anchor {
-                    moved_in = true;
-                    method(entries, anchor, id);
-                }
-            } else if utils::check_for_dup(&new_path).is_err()
-                || std::fs::rename(&entry.path, new_path).is_err()
-            {
-                fail = true;
-            } else {
-                moved_outside += 1;
-            }
-        }
-
-        if moved_in || moved_outside > 0 {
-            self.tree_state.expanded.insert(context_id);
-        }
-
-        if moved_outside > 0 {
-            self.pending_move = Some(HandleMove::new(moved_outside, anchor, method));
-        }
-
-        if moved_in {
-            set_msg_if_error!(self.message, profile.write_state());
-        }
-
-        if fail {
-            self.message
-                .set_error_from_str("Couldn't move some of the files");
-        }
+        let result = self.library.move_entries(marked, to);
+        self.show_result(result);
     }
 
+    /// Moves the selected entry before the entry above it, or after the last
+    /// entry of its folder if it's the first one.
     pub fn move_up(&mut self) {
-        let Some((id, profile)) = (self.tree_state.selected).zip(self.games.get_profile_mut())
-        else {
+        let Some((entries, tree)) = self.view() else {
+            return;
+        };
+        let Some(id) = tree.selected else {
             return;
         };
 
-        let entries = &mut profile.entries;
+        let to = match entries.previous_sibling(id) {
+            Some(previous) => Position::Before(previous),
+            None => {
+                match successors(entries.next_sibling(id), |id| entries.next_sibling(*id)).last() {
+                    Some(last) => Position::After(last),
+                    None => return,
+                }
+            }
+        };
 
-        if let Some(swap_with) = entries[id].previous_sibling() {
-            entries.insert_before(swap_with, id);
-        } else if let Some(swap_with) = entries.following_siblings(id).next_back() {
-            entries.insert_after(swap_with, id);
-        } else {
-            return;
-        }
-
-        set_msg_if_error!(self.message, profile.write_state());
+        let result = self.library.move_entries([id], to);
+        self.show_result(result);
     }
 
+    /// Moves the selected entry after the entry below it, or before the
+    /// first entry of its folder if it's the last one.
     pub fn move_down(&mut self) {
-        let Some((id, profile)) = (self.tree_state.selected).zip(self.games.get_profile_mut())
-        else {
+        let Some((entries, tree)) = self.view() else {
+            return;
+        };
+        let Some(id) = tree.selected else {
             return;
         };
 
-        let entries = &mut profile.entries;
+        let to = match entries.next_sibling(id) {
+            Some(next) => Position::After(next),
+            None => match successors(entries.previous_sibling(id), |id| {
+                entries.previous_sibling(*id)
+            })
+            .last()
+            {
+                Some(first) => Position::Before(first),
+                None => return,
+            },
+        };
 
-        if let Some(swap_with) = entries[id].next_sibling() {
-            entries.insert_after(swap_with, id);
-        } else if let Some(swap_with) = entries.preceding_siblings(id).next_back() {
-            entries.insert_before(swap_with, id);
-        } else {
-            return;
-        }
-
-        set_msg_if_error!(self.message, profile.write_state());
+        let result = self.library.move_entries([id], to);
+        self.show_result(result);
     }
 
     pub fn open_all_folds(&mut self) {
-        if let Some(entries) = self.games.get_entries() {
-            self.tree_state
-                .expanded
-                .extend(entries.iter_ids().filter(|id| entries[*id].is_folder()));
+        if let Some((entries, tree)) = self.view() {
+            let folders =
+                (entries.iter()).filter(|id| entries.get(*id).is_some_and(Entry::is_folder));
+            tree.expanded.extend(folders);
         }
     }
 
     pub fn close_all_folds(&mut self) {
-        if let Some(entries) = self.games.get_entries() {
-            self.tree_state.expanded.clear();
+        if let Some((entries, tree)) = self.view() {
+            tree.expanded.clear();
 
-            if let Some(id) = self.tree_state.selected.and_then(|id| {
-                entries
-                    .ancestors(id)
-                    .filter(|id| Some(*id) != entries.root())
-                    .last()
-            }) {
-                self.tree_state.selected = Some(id);
+            if let Some(top) = tree.selected.and_then(|id| entries.ancestors(id).last()) {
+                tree.selected = Some(top);
             }
         }
     }
 
     pub fn jump_to_parent(&mut self) {
-        self.tree_state
-            .select_unchecked(self.tree_state.selected.and_then(|id| {
-                self.games
-                    .get_entries()
-                    .and_then(|entries| entries.non_root_parent(id))
-            }));
+        if let Some((entries, tree)) = self.view()
+            && let Some(parent) = tree.selected.and_then(|id| entries.parent(id))
+        {
+            tree.selected = Some(parent);
+        }
     }
 
+    /// Closes the selected folder if it's open, or else its folder, which
+    /// gets selected.
     pub fn on_left(&mut self) {
-        let Some(entries) = self.games.get_entries() else {
+        let Some((entries, tree)) = self.view() else {
             return;
         };
 
-        if let Some(id) = self.tree_state.selected.and_then(|id| {
-            (self.tree_state.expanded.contains(&id))
+        if let Some(id) = tree.selected.and_then(|id| {
+            (tree.expanded.contains(&id))
                 .then_some(id)
-                .or(entries.non_root_parent(id))
+                .or(entries.parent(id))
         }) {
-            self.tree_state.select_unchecked(Some(id));
-            self.tree_state.expanded.remove(&id);
+            tree.selected = Some(id);
+            tree.expanded.remove(&id);
+        }
+    }
+
+    pub fn on_right(&mut self) {
+        if let Some(id) = self.selected()
+            && self.selected_entry().is_some_and(Entry::is_folder)
+            && let Some(tree) = self.tree_mut()
+        {
+            tree.expanded.insert(id);
         }
     }
 
     pub fn on_up(&mut self) {
-        if let Some(entries) = self.games.get_entries() {
-            self.tree_state.select_prev(entries);
+        if let Some(tree) = self.tree_mut() {
+            tree.select_prev();
             self.auto_mark_save_file();
-        }
-    }
-    pub fn on_right(&mut self) {
-        if let Some(id) = self.tree_state.selected
-            && self.selected_entry().is_some_and(|entry| entry.is_folder())
-        {
-            self.tree_state.expanded.insert(id);
         }
     }
 
     pub fn on_down(&mut self) {
-        if let Some(entries) = self.games.get_entries() {
-            self.tree_state.select_next(entries);
+        if let Some(tree) = self.tree_mut() {
+            tree.select_next();
             self.auto_mark_save_file();
         }
     }
 
     pub fn select_first(&mut self) {
-        if let Some(entries) = self.games.get_entries() {
-            self.tree_state.select_first(entries);
+        if let Some(tree) = self.tree_mut() {
+            tree.select_first();
             self.auto_mark_save_file();
         }
     }
 
     pub fn select_last(&mut self) {
-        if let Some(entries) = self.games.get_entries() {
-            self.tree_state.select_last(entries);
+        if let Some(tree) = self.tree_mut() {
+            tree.select_last();
             self.auto_mark_save_file();
         }
     }
 
+    /// Selects the nearest folder above the selected entry among its
+    /// siblings and the folders it's in, or the last top-level folder.
     pub fn up_directory(&mut self) {
-        if let Some(id) = self.tree_state.selected {
-            if let Some(entries) = self.games.get_entries()
-                && let Some(root) = entries.root()
-            {
-                self.tree_state.select_unchecked(
-                    entries
-                        .predecessors(id)
-                        .chain(entries.children(root).rev())
-                        .find(|id| entries[*id].is_folder() && *id != root),
-                );
-            }
-        } else {
-            self.select_first();
+        let Some((entries, tree)) = self.view() else {
+            return;
+        };
+        let Some(id) = tree.selected else {
+            return self.select_first();
+        };
+
+        let predecessors = successors(Some(id), |id| {
+            entries
+                .previous_sibling(*id)
+                .or_else(|| entries.parent(*id))
+        })
+        .skip(1);
+
+        if let Some(folder) = predecessors
+            .chain(entries.top_level().rev())
+            .find(|id| entries.get(*id).is_some_and(Entry::is_folder))
+        {
+            tree.selected = Some(folder);
         }
     }
 
+    /// Selects the nearest folder below the selected entry among its
+    /// siblings and the siblings of the folders it's in, or the first
+    /// top-level folder.
     pub fn down_directory(&mut self) {
-        if let Some(id) = self.tree_state.selected {
-            if let Some(entries) = self.games.get_entries()
-                && let Some(root) = entries.root()
-            {
-                self.tree_state.select_unchecked(
-                    entries
-                        .following_siblings(id)
-                        .chain(
-                            entries
-                                .ancestors(id)
-                                .flat_map(|id| entries.following_siblings(id)),
-                        )
-                        .chain(entries.children(root))
-                        .find(|id| entries[*id].is_folder() && *id != root),
-                );
-            }
-        } else {
-            self.select_last();
+        let Some((entries, tree)) = self.view() else {
+            return;
+        };
+        let Some(id) = tree.selected else {
+            return self.select_last();
+        };
+
+        let following =
+            |id: EntryId| successors(entries.next_sibling(id), |id| entries.next_sibling(*id));
+
+        if let Some(folder) = following(id)
+            .chain(entries.ancestors(id).flat_map(following))
+            .chain(entries.top_level())
+            .find(|id| entries.get(*id).is_some_and(Entry::is_folder))
+        {
+            tree.selected = Some(folder);
         }
     }
 
-    pub fn show_load_result(&mut self, result: Result<String, SaveFileError>) {
-        match result {
-            Ok(path) => {
-                self.message
-                    .set_message_with_timeout(&format!("Loaded {path}"), 5);
+    /// Copies the save to the game's save file and, if `mark_active`, makes
+    /// it the active save.
+    fn load(&mut self, save: EntryId, mark_active: bool) {
+        let path = (self.entries())
+            .map(|entries| display_path(&entries, save))
+            .unwrap_or_default();
+
+        match self.library.load(save, mark_active) {
+            Ok(()) => self
+                .message
+                .set_message_with_timeout(&format!("Loaded {path}"), 5),
+            Err(Error::LoadNotRecorded { source }) => {
+                let reason = describe(&source, &self.state_dir);
+                self.message.set_warning(&format!(
+                    "loaded {path}, but couldn't make it active: {reason}"
+                ));
             }
-            Err(error)
-                if matches!(
-                    &error,
-                    SaveFileError::MissingSaveFilePath
-                        | SaveFileError::MissingActiveSaveFile
-                        | SaveFileError::NoSaveFiles
-                ) =>
-            {
-                self.message.set_warning(&error.to_string());
-            }
-            Err(error) => {
-                self.message.set_error_from_str(&error.to_string());
-            }
+            Err(error) => self.show_error(&error),
         }
-    }
-
-    pub fn load_save_file(
-        &mut self,
-        path: &Path,
-        mark_as_active: bool,
-    ) -> Result<String, SaveFileError> {
-        let game = self.games.get_game_unchecked_mut();
-        let save_file_path = game
-            .savefile_path
-            .as_ref()
-            .ok_or(SaveFileError::MissingSaveFilePath)?;
-
-        std::fs::copy(path, save_file_path)?;
-
-        let profile = game.get_profile_mut().unwrap();
-
-        if mark_as_active {
-            profile.update_active_save_file(path)?;
-            self.tree_state.active = self.tree_state.selected;
-        }
-
-        Ok(profile.rel_path_to(path))
     }
 
     pub fn load_selected_save_file(&mut self) {
-        if let Some(entry) = self.selected_entry()
-            && entry.is_file()
-        {
-            let path = entry.path.clone();
-            let result = self.load_save_file(&path, true);
-            self.show_load_result(result);
+        if let Some(save) = self.selected_save() {
+            self.load(save, true);
         }
     }
 
-    pub fn load_random_save_file(&mut self) -> Result<String, SaveFileError> {
-        let Some(entries) = self.games.get_entries_mut() else {
-            return Err(SaveFileError::MissingProfile);
+    pub fn load_random_save_file(&mut self) {
+        let Some(entries) = self.entries() else {
+            return;
         };
 
-        let save_files = entries
-            .iter_ids()
-            .filter(|id| entries[*id].is_file())
-            .collect::<Vec<NodeId>>();
+        let saves: Vec<EntryId> = (entries.iter())
+            .filter(|id| entries.get(*id).is_some_and(|entry| !entry.is_folder()))
+            .collect();
 
-        let id = fastrand::choice(save_files).ok_or(SaveFileError::NoSaveFiles)?;
-        self.tree_state.select(Some(id), entries);
-
-        let entries = self
-            .games
-            .get_entries()
-            .ok_or(SaveFileError::MissingProfile)?;
-        let path = entries[id].path.clone();
-
-        self.load_save_file(&path, true)
+        match fastrand::choice(saves) {
+            Some(save) => {
+                self.select_entry(save);
+                self.load(save, true);
+            }
+            None => self
+                .message
+                .set_warning("the selected profile contains no save files"),
+        }
     }
 
-    pub fn load_active_save_file(&mut self) -> Result<String, SaveFileError> {
-        let path = self
-            .games
-            .get_profile()
-            .ok_or(SaveFileError::MissingProfile)?
-            .get_active_save_file()
-            .ok_or(SaveFileError::MissingActiveSaveFile)?;
-
-        self.load_save_file(&path, false)
+    pub fn load_active_save_file(&mut self) {
+        match self.entries().and_then(|entries| entries.active_save()) {
+            Some(save) => self.load(save, false),
+            None => self
+                .message
+                .set_warning("no active save file exists for the selected profile"),
+        }
     }
 
     pub fn mark_selected_save_file(&mut self) {
-        if let Some(path) = self
-            .selected_entry()
-            .filter(|entry| entry.is_file())
-            .map(|entry| entry.path.clone())
-        {
-            let profile = self.games.get_profile_mut().unwrap();
-            set_msg_if_error!(self.message, profile.update_active_save_file(&path));
-            self.tree_state.active = self.tree_state.selected;
+        if let Some(save) = self.selected_save() {
+            let result = self.library.set_active_save(save);
+            self.show_result(result);
         }
     }
 
+    /// Makes the selected save active, if the `auto_mark_save_file` option is
+    /// on. Each time takes the state directory's lock, reads the profile
+    /// again and, unless the save is already active, writes the profile's
+    /// state file.
     pub fn auto_mark_save_file(&mut self) {
         if OPTIONS.auto_mark_save_file {
             self.mark_selected_save_file();
         }
     }
 
-    pub fn import_save_file(&mut self, top_level: bool) -> Result<(), SaveFileError> {
-        let savefile_path = self
-            .games
-            .get_game_unchecked()
-            .savefile_path
-            .clone()
-            .ok_or(SaveFileError::MissingSaveFilePath)?;
+    /// Copies the game's save file into the selected folder, or the folder of
+    /// the selected save, or with `top_level` to the top level.
+    pub fn import_save_file(&mut self, top_level: bool) {
+        let Some(parent) = self.context_parent(top_level) else {
+            return;
+        };
 
-        let id = self.context_node_id(top_level);
-        let mut path = self.games.get_entries().unwrap()[id]
-            .path
-            .join(savefile_path.file_name().unwrap());
-        utils::make_path_unique(&mut path);
-
-        std::fs::copy(&savefile_path, &path)?;
-        self.tree_state.expanded.insert(id);
-
-        Ok(())
-    }
-
-    pub fn replace_save_file(&mut self) -> Result<()> {
-        if let Some(entry) = self.selected_entry()
-            && entry.is_file()
-        {
-            if let Some(savefile_path) = &self.games.get_game_unchecked().savefile_path {
-                std::fs::copy(savefile_path, &entry.path)?;
-            } else {
-                self.message
-                    .set_warning("No savefile path is set for the game.");
-            }
+        match self.library.import_save(Position::Last(parent)) {
+            Ok(save) => self.select_entry(save),
+            Err(error) => self.show_error(&error),
         }
-
-        Ok(())
     }
 
+    /// Lists the saves of the profile shown, or with `global` of every
+    /// profile of the active game, in the fuzzy finder.
     pub fn open_fuzzy_finder(&mut self, global: bool) {
-        if global {
-            match Global::new(self) {
-                Ok(picker) => self.fuzzy_finder.set_picker(picker),
-                Err(e) => self.message.set_error(&e),
-            }
+        let items = if global {
+            self.saves_in_every_profile()
         } else {
-            self.fuzzy_finder.set_picker(Local::new(self));
-        }
+            (self.entries().as_ref())
+                .map(picker::saves)
+                .unwrap_or_default()
+        };
 
+        self.fuzzy_finder.set_items(items);
         self.fuzzy_finder.update_matches();
     }
 
+    /// Lists the saves of every profile of the active game, reading the
+    /// profiles that weren't read.
+    fn saves_in_every_profile(&mut self) -> Vec<(nucleo_matcher::Utf32String, EntryId)> {
+        let profiles: Vec<ProfileId> = (self.library.active_game())
+            .and_then(|game| self.library.game(game).ok()?.profiles())
+            .into_iter()
+            .flatten()
+            .map(Profile::id)
+            .collect();
+        let mut items = Vec::new();
+
+        for profile in profiles {
+            if self.library.profile(profile).is_ok_and(|p| !p.is_read())
+                && let Err(error) = self.library.read_profile(profile)
+            {
+                self.show_error(&error);
+                continue;
+            }
+
+            if let Ok(entries) = self.library.entries(profile)
+                && let Ok(name) = self.library.profile(profile).map(Profile::name)
+            {
+                items.extend(picker::saves_in_profile(&entries, &name.to_string_lossy()));
+            }
+        }
+
+        items
+    }
+
+    /// Selects the entry picked in the fuzzy finder, showing its profile
+    /// first if it's another one.
     pub fn jump_to_entry(&mut self) {
-        if let Some(idx) = self.fuzzy_finder.selected_idx()
-            && let Some(picker) = self.fuzzy_finder.picker.take()
-        {
-            picker.jump(idx, self);
+        let Some(&id) = self.fuzzy_finder.selected_target() else {
+            return;
+        };
+        let profile = id.profile();
+
+        if self.shown_profile() != Some(profile) {
+            if let Err(error) = self.library.set_active_profile(profile) {
+                return self.show_error(&error);
+            }
+
+            self.sync();
+        }
+
+        if let Some(tree) = self.trees.get_mut(&profile) {
+            tree.selected = Some(id);
         }
     }
 
     pub fn mark_entry(&mut self) {
-        if let Some(id) = self.tree_state.selected {
-            if !self.tree_state.unmark(id) {
-                self.tree_state.mark(id);
-            }
-
+        if let Some(tree) = self.tree_mut()
+            && let Some(id) = tree.selected
+        {
+            tree.toggle_mark(id);
             self.on_down();
         }
     }
 }
 
-/// Moves the second node relative to the first, like [`Tree::insert_after`].
-type MoveMethod = fn(&mut Tree<Entry>, NodeId, NodeId);
-
-struct HandleMove {
-    count: u32,
-    relative: NodeId,
-    method: MoveMethod,
+/// The selected item of a list of games or profiles, kept by id, so it stays
+/// selected when items are added or removed before it.
+pub struct ListSelection<Id> {
+    pub selected: Option<Id>,
+    /// The ids listed, as of the last [`sync`](Self::sync).
+    ids: Vec<Id>,
+    /// Keeps the list's scroll offset between frames. Its selected index
+    /// follows `selected`.
+    pub state: ListState,
 }
 
-impl HandleMove {
-    fn new(count: u32, relative: NodeId, method: MoveMethod) -> Self {
+impl<Id> Default for ListSelection<Id> {
+    fn default() -> Self {
         Self {
-            count,
-            relative,
-            method,
+            selected: None,
+            ids: Vec::new(),
+            state: ListState::default(),
         }
-    }
-
-    fn execute(&mut self, entries: &mut Tree<Entry>, id: NodeId) {
-        (self.method)(entries, self.relative, id);
-        self.count = self.count.saturating_sub(1);
     }
 }
 
-impl HandleFileSystemEvent for App {
-    fn on_create(&mut self, path: &Path) -> Result<()> {
-        let Some(entries) = self.games.get_entries_mut() else {
-            return Ok(());
-        };
+impl<Id: Copy + Eq> ListSelection<Id> {
+    /// Brings the selection up to date with `ids`, the items listed now, in
+    /// order. If the selected item is gone, the item now at its position is
+    /// selected, or the last one; if nothing is selected, the first one is.
+    pub fn sync(&mut self, ids: impl IntoIterator<Item = Id>) {
+        let ids: Vec<Id> = ids.into_iter().collect();
 
-        if let Some(parent_id) = path.parent().and_then(|path| entries.find_by_path(path)) {
-            let new = entries.append_value(parent_id, Entry::new(path));
-
-            if self
-                .tree_state
-                .selected
-                .filter(|id| entries.contains(*id))
-                .is_none()
-            {
-                self.tree_state.select_unchecked(Some(new));
-            }
-        }
-
-        Ok(())
-    }
-
-    fn on_rename(&mut self, path: &Path, new_path: &Path) -> Result<()> {
-        let Some(profile) = self.games.get_profile_mut() else {
-            return Ok(());
-        };
-
-        let Some(entry_id) = profile.entries.find_by_path(path) else {
-            return Ok(());
-        };
-
-        if let Some(handle) = &mut self.pending_move {
-            handle.execute(&mut profile.entries, entry_id);
-            if handle.count == 0 {
-                self.pending_move = None;
-            }
-        } else if let Some(new_parent) = new_path
-            .parent()
-            .filter(|parent| Some(*parent) != path.parent())
-            .and_then(|path| profile.entries.find_by_path(path))
+        if let Some(selected) = self.selected
+            && !ids.contains(&selected)
         {
-            profile.entries.append(new_parent, entry_id);
+            self.selected = (self.position(selected))
+                .and_then(|index| ids.get(index).or(ids.last()))
+                .copied();
         }
 
-        profile.entries.update_paths(entry_id, new_path)?;
-
-        if matches!(profile.get_active_save_file(), Some(active_path) if active_path == path) {
-            profile.update_active_save_file(new_path)?;
-        } else {
-            set_msg_if_error!(self.message, profile.write_state());
-        }
-
-        Ok(())
+        self.ids = ids;
+        self.selected = self.selected.or(self.ids.first().copied());
+        self.state.select(self.index());
     }
 
-    fn on_delete(&mut self, path: &Path) -> Result<()> {
-        let Some(profile) = self.games.get_profile_mut().filter(|p| p.path.exists()) else {
-            return Ok(());
-        };
+    /// Returns the index of the item with the given id.
+    pub fn position(&self, id: Id) -> Option<usize> {
+        self.ids.iter().position(|listed| *listed == id)
+    }
 
-        if matches!(profile.get_active_save_file(), Some(active_path) if active_path == path) {
-            profile.reset_active_save_file()?;
+    pub fn index(&self) -> Option<usize> {
+        self.position(self.selected?)
+    }
+
+    pub fn select(&mut self, id: Id) {
+        self.selected = Some(id);
+        self.state.select(self.index());
+    }
+
+    pub fn select_index(&mut self, index: usize) {
+        if let Some(&id) = self.ids.get(index) {
+            self.select(id);
         }
+    }
 
-        if let Some(entry_id) = profile.entries.find_by_path(path) {
-            self.tree_state.remove(&mut profile.entries, entry_id);
-        }
+    /// Selects the next item, or the first one after the last.
+    pub fn next(&mut self) {
+        let next = self.index().map_or(0, |index| index + 1);
+        self.select_index(if next < self.ids.len() { next } else { 0 });
+    }
 
-        Ok(())
+    /// Selects the previous item, or the last one before the first.
+    pub fn previous(&mut self) {
+        let last = self.ids.len().saturating_sub(1);
+        let previous = self
+            .index()
+            .map_or(0, |index| index.checked_sub(1).unwrap_or(last));
+        self.select_index(previous);
+    }
+
+    pub fn select_first(&mut self) {
+        self.select_index(0);
+    }
+
+    pub fn select_last(&mut self) {
+        self.select_index(self.ids.len().saturating_sub(1));
     }
 }
 
@@ -1071,5 +1333,41 @@ impl<T> StatefulList<T> {
         self.state
             .selected()
             .and_then(|idx| self.items.get_mut(idx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::App;
+    use bawa_core::SaveLibrary;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn confirming_a_deletion_deletes_only_what_the_prompt_showed() {
+        let dir = TempDir::new().unwrap();
+        let saves = TempDir::new().unwrap();
+        let mut library = SaveLibrary::open(dir.path()).unwrap();
+
+        for name in ["a", "b", "c"] {
+            library
+                .create_game(name, &saves.path().join("save.sl2"))
+                .unwrap();
+        }
+
+        let mut app = App::new(library, dir.path().to_owned());
+        let b = app.library.game_by_name("b").unwrap().id();
+        app.games.select(b);
+        app.confirm_game_deletion();
+
+        // Another process deletes the game while the prompt is open, and the
+        // selection moves on to the next game.
+        fs::remove_dir_all(dir.path().join("b")).unwrap();
+        app.library.read_games().unwrap();
+        app.sync();
+        app.on_confirmation();
+
+        assert!(app.library.game_by_name("a").is_some());
+        assert!(app.library.game_by_name("c").is_some());
     }
 }

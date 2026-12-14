@@ -96,6 +96,10 @@ pub struct UserOptions {
 }
 
 pub struct Options {
+    /// Makes each save active as soon as it's selected in the tree. Each
+    /// selection takes the state directory's lock, reads the profile again
+    /// and, unless the save was already active, writes the profile's state
+    /// file.
     pub auto_mark_save_file: bool,
     pub hide_extensions: bool,
     pub incremental_search: bool,

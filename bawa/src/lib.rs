@@ -2,14 +2,13 @@ pub mod app;
 pub mod cli;
 mod commands;
 pub mod config;
-mod entry;
 mod event;
 mod fuzzy_finder;
-mod game;
+mod game_creation;
 mod help;
 mod input;
 mod message;
 pub mod search;
+#[cfg(test)]
+mod testing;
 pub mod ui;
-mod utils;
-mod watcher;

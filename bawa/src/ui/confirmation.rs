@@ -1,5 +1,6 @@
 use super::{Scroller, popup::window_from_dimensions};
-use crate::{app::App, config::THEME};
+use crate::{app::App, config::THEME, fuzzy_finder::picker::display_path};
+use bawa_core::{EntryId, GameId, ProfileId};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Offset, Rect},
@@ -17,12 +18,14 @@ pub fn draw_confirmation_window(f: &mut Frame, prompt: &mut Prompt) {
     f.render_widget(prompt, window);
 }
 
-#[derive(Clone, Copy, Debug)]
+/// What a prompt asks to confirm, with the ids of what it shows, which
+/// confirming acts on.
+#[derive(Clone, Debug)]
 pub enum Context {
-    Deletion,
-    Replacing,
-    GameDeletion,
-    ProfileDeletion,
+    Deletion(Vec<EntryId>),
+    Replacing(EntryId),
+    GameDeletion(GameId),
+    ProfileDeletion(ProfileId),
 }
 
 pub struct Prompt {
@@ -34,44 +37,32 @@ pub struct Prompt {
 
 impl Prompt {
     pub fn new(app: &App, context: Context) -> Self {
-        let title = match context {
-            Context::Deletion => {
-                let (count, postfix) = if app.tree_state.marked.is_empty() {
-                    (1, "")
-                } else {
-                    (app.tree_state.marked.len(), "s")
-                };
-                format!("Permanently delete {count} selected file{postfix}")
+        let title = match &context {
+            Context::Deletion(ids) => {
+                let postfix = if ids.len() == 1 { "" } else { "s" };
+                format!("Permanently delete {} selected file{postfix}", ids.len())
             }
-            Context::Replacing => "Overwrite the selected file".to_owned(),
-            Context::GameDeletion => "Permanently delete the selected game".to_owned(),
-            Context::ProfileDeletion => "Permanently delete the selected profile".to_owned(),
+            Context::Replacing(_) => "Overwrite the selected file".to_owned(),
+            Context::GameDeletion(_) => "Permanently delete the selected game".to_owned(),
+            Context::ProfileDeletion(_) => "Permanently delete the selected profile".to_owned(),
         };
 
-        let body = match context {
-            Context::Deletion if !app.tree_state.marked.is_empty() => {
-                let profile = app.games.get_profile().unwrap();
-                let marked_entries = app.tree_state.marked.iter();
-                marked_entries
-                    .map(|id| profile.rel_path_to(&profile.entries[*id].path))
-                    .collect()
-            }
-            Context::Deletion | Context::Replacing => {
-                let profile = app.games.get_profile().unwrap();
-                vec![profile.rel_path_to(&app.selected_entry().unwrap().path)]
-            }
-            Context::GameDeletion => {
-                vec![app.games.inner.get_selected().unwrap().name().into_owned()]
-            }
-            Context::ProfileDeletion => {
-                vec![
-                    (app.games.get_profiles())
-                        .get_selected()
-                        .unwrap()
-                        .name()
-                        .into_owned(),
-                ]
-            }
+        let entry_paths = |ids: &[EntryId]| {
+            let entries = app.entries();
+            (ids.iter())
+                .filter_map(|id| Some(display_path(entries.as_ref()?, *id)))
+                .collect()
+        };
+
+        let body = match &context {
+            Context::Deletion(ids) => entry_paths(ids),
+            Context::Replacing(id) => entry_paths(&[*id]),
+            Context::GameDeletion(id) => (app.library.game(*id).into_iter())
+                .map(|game| game.name().to_string_lossy().into_owned())
+                .collect(),
+            Context::ProfileDeletion(id) => (app.library.profile(*id).into_iter())
+                .map(|profile| profile.name().to_string_lossy().into_owned())
+                .collect(),
         };
 
         Self {

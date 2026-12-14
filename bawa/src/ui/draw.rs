@@ -1,9 +1,9 @@
 use super::{confirmation::draw_confirmation_window, popup::window_from_dimensions, set_cursor};
 use crate::{
-    app::{App, StatefulList},
+    app::App,
     config::THEME,
     fuzzy_finder::FuzzyFinder,
-    game::creation::{CreatingGame, Step},
+    game_creation::{CreatingGame, Step},
     help::Help,
     input::Mode,
     message::Kind as MessageKind,
@@ -14,37 +14,55 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Margin, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
-use std::fmt::Display;
+
+/// The most rows the message takes. A longer message is cut off, ending
+/// with "…".
+const MESSAGE_ROWS: usize = 3;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    // The message and the input get a line each, above one another, so an error
-    // can be shown while the input it is about is still open. A footer line
-    // with nothing to show has no height, leaving its space to the main view.
+    // The message and the input are shown above one another, so an error can
+    // be shown while the input it is about is still open. The message wraps
+    // onto up to `MESSAGE_ROWS` rows. A footer with nothing to show has no
+    // height, leaving its space to the main view.
+    let message = message_paragraph(app);
+    let message_rows = if app.message.is_empty() {
+        0
+    } else {
+        message.line_count(f.area().width)
+    };
+
     let [main_area, message_area, input_area] = Layout::vertical([
         Constraint::Min(1),
-        Constraint::Length(u16::from(!app.message.is_empty())),
+        Constraint::Length(message_rows.min(MESSAGE_ROWS) as u16),
         Constraint::Length(u16::from(app.footer_input.is_some())),
     ])
     .areas(f.area());
 
-    draw_message(f, app, message_area);
+    draw_message(f, message, message_rows, message_area);
     draw_input(f, app, input_area);
     draw_main(f, app, main_area);
 
     if app.mode.is_profile_selection() {
+        let game = (app.library.active_game())
+            .and_then(|game| app.library.game(game).ok())
+            .map(|game| game.name().to_string_lossy().into_owned())
+            .unwrap_or_default();
+
         draw_list_with_help(
             f,
-            format!("Profiles [{}]", app.games.get_game_unchecked().name()),
-            app.games.get_profiles_mut(),
+            format!("Profiles [{game}]"),
+            app.profile_names(),
+            &mut app.profiles.state,
             &app.help.bindings.profile_selection,
         );
     } else if app.mode.is_game_selection() {
         draw_list_with_help(
             f,
             "Games".to_owned(),
-            &mut app.games.inner,
+            app.game_names(),
+            &mut app.games.state,
             &app.help.bindings.game_selection,
         );
 
@@ -114,38 +132,55 @@ fn draw_game_creation(f: &mut Frame<'_>, state: &mut CreatingGame) {
             f.render_widget(manual, manual_area);
             f.render_widget(preset, preset_area);
         }
-        Step::Presets(presets) => draw_list_with_help(f, "Presets".to_owned(), presets, &[]),
-        Step::SaveFileLocations(paths) => draw_list_with_help(f, "Paths".to_owned(), paths, &[]),
+        Step::Presets(presets) => {
+            let names = presets.items.iter().map(ToString::to_string).collect();
+            draw_list_with_help(f, "Presets".to_owned(), names, &mut presets.state, &[]);
+        }
+        Step::SaveFileLocations(paths) => {
+            let paths_shown = paths.items.clone();
+            draw_list_with_help(f, "Paths".to_owned(), paths_shown, &mut paths.state, &[]);
+        }
     }
 }
 
 fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
-    let Some(game) = app.games.get_game() else {
+    let Some(id) = app.shown_profile() else {
+        return;
+    };
+    let (Ok(entries), Some(tree)) = (app.library.entries(id), app.trees.get_mut(&id)) else {
+        return;
+    };
+    let Ok(profile) = app.library.profile(id) else {
+        return;
+    };
+    let Ok(game) = app.library.game(profile.game()) else {
         return;
     };
 
-    let Some(profile) = game.get_profile() else {
-        return;
-    };
+    let title = format!(
+        "{} [{}]",
+        profile.name().to_string_lossy(),
+        game.name().to_string_lossy()
+    );
 
     f.render_stateful_widget(
-        Tree::from_entries(&profile.entries, |id| app.tree_state.expanded.contains(&id))
+        Tree::new(&tree.rows, entries.active_save())
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .title(format!("{} [{}]", profile.name(), game.name()))
+                    .title(title)
                     .title_style(THEME.title),
             )
             .highlight_style(THEME.selected)
             .marked_style(THEME.marked)
             .active_style(THEME.active),
         area,
-        &mut app.tree_state,
+        tree,
     );
 }
 
-pub fn draw_fuzzy_finder(f: &mut Frame, fuzzy_finder: &mut FuzzyFinder, area: Rect) {
+pub fn draw_fuzzy_finder<T>(f: &mut Frame, fuzzy_finder: &mut FuzzyFinder<T>, area: Rect) {
     f.render_widget(Clear, area);
 
     let [mut search_bar_area, results_area] =
@@ -250,21 +285,17 @@ fn draw_help(f: &mut Frame, help: &mut Help) {
     f.render_widget(help_text, window);
 }
 
-fn draw_list_with_help<T: Display>(
+fn draw_list_with_help(
     f: &mut Frame,
     title: String,
-    list: &mut StatefulList<T>,
+    items: Vec<String>,
+    state: &mut ListState,
     help_entries: &[(String, &str)],
 ) {
     const VER_MARGIN: u16 = 6;
     const RIGHT_PADDING: u16 = 4;
 
-    let item_texts: Vec<Span> = list
-        .items
-        .iter()
-        .map(ToString::to_string)
-        .map(Span::raw)
-        .collect();
+    let item_texts: Vec<Span> = items.into_iter().map(Span::raw).collect();
 
     let mut spans = Vec::new();
 
@@ -324,23 +355,35 @@ fn draw_list_with_help<T: Display>(
 
     let w = List::new(list_items).highlight_style(THEME.selected);
 
-    f.render_stateful_widget(w, entry_area, &mut list.state);
+    f.render_stateful_widget(w, entry_area, state);
     f.render_widget(help_widget, help_area);
 }
 
-fn draw_message(f: &mut Frame, app: &App, area: Rect) {
-    if app.message.is_empty() {
-        return;
-    }
-
+fn message_paragraph(app: &App) -> Paragraph<'_> {
     let style = match app.message.kind {
         MessageKind::Info => Style::default(),
         MessageKind::Error => THEME.error,
         MessageKind::Warning => THEME.warning,
     };
 
-    let line = Line::styled(app.message.as_str(), style);
-    f.render_widget(line, area);
+    Paragraph::new(app.message.as_str())
+        .style(style)
+        .wrap(Wrap { trim: false })
+}
+
+/// Draws the message, which wraps onto `rows` rows, ending it with "…" if
+/// they don't fit in `area`.
+fn draw_message(f: &mut Frame, message: Paragraph, rows: usize, area: Rect) {
+    f.render_widget(message, area);
+
+    if rows > usize::from(area.height)
+        && let Some(cell) = f.buffer_mut().cell_mut((
+            area.right().saturating_sub(1),
+            area.bottom().saturating_sub(1),
+        ))
+    {
+        cell.set_symbol("…");
+    }
 }
 
 fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
