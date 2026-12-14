@@ -5,16 +5,16 @@ use crate::{
     error::{
         CatchUpFailedSnafu, CopySnafu, CreateFolderSnafu, CreateStateDirSnafu, EntriesFailedSnafu,
         Error, IdKind, InvalidSaveFilePathReason, InvalidSaveFilePathSnafu, LoadNotRecordedSnafu,
-        LoadSnafu, MoveIntoItselfSnafu, NameTakenSnafu, NoSaveFilePathSnafu, NotAFolderSnafu,
-        NotASaveSnafu, NotReadSnafu, NotUtf8Snafu, OtherProfileSnafu, Problem, ProblemKind,
-        RemoveSnafu, RenameSnafu, Result, StaleIdSnafu, StateNotWritableSnafu,
+        LoadSnafu, MigrateSnafu, MoveIntoItselfSnafu, NameTakenSnafu, NoSaveFilePathSnafu,
+        NotAFolderSnafu, NotASaveSnafu, NotReadSnafu, NotUtf8Snafu, OtherProfileSnafu, Problem,
+        ProblemKind, RemoveSnafu, RenameSnafu, Result, StaleIdSnafu, StateNotWritableSnafu,
     },
     format::{self, LoadedSave, RootState, STATE_FILE, Unknown},
     fs,
     game::{self, Game, Profile, ProfileContents},
     id::{EntryId, GameId, ProfileId},
     lock::{Guard, LockFile},
-    patch,
+    migrate_v0, patch,
     position::{Parent, Place, Position},
     tree::NodeId,
     validate::{ensure_outside_state_dir, validate_name, validate_save_file_path},
@@ -96,6 +96,15 @@ impl SaveLibrary {
     ///
     /// Problems with the directory's state file don't keep it from opening;
     /// they're listed by [`problems`](Self::problems).
+    ///
+    /// A state directory written by bawa 0.1 is converted to the current
+    /// format first, while holding the lock. The order of each profile's
+    /// entries and the active game, profile and save are kept, and every
+    /// entry gets an id. bawa 0.1 can't read the converted directory. A state
+    /// file of bawa 0.1 that can't be read is renamed and listed as a
+    /// [`MigrationSkipped`](ProblemKind::MigrationSkipped) problem. Fails with
+    /// [`Error::Migrate`] if the conversion fails, and continues it the next
+    /// time the directory is opened.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         std::fs::create_dir_all(&path).context(CreateStateDirSnafu { path: &path })?;
@@ -115,6 +124,7 @@ impl SaveLibrary {
             shared: Arc::new(Shared::new()),
             watcher: None,
         };
+        library.convert_v0()?;
         library.read_games()?;
 
         Ok(library)
@@ -1214,6 +1224,32 @@ impl SaveLibrary {
             let after = Snapshot::take(self);
             self.changes.record(&before, &after);
         }
+    }
+
+    /// Converts the state directory if it's in bawa 0.1's format, as
+    /// [`open`](Self::open) describes.
+    fn convert_v0(&mut self) -> Result<()> {
+        if !format::is_v0(&self.path) {
+            return Ok(());
+        }
+
+        let lock = Arc::clone(&self.lock);
+        let guard = lock.lock()?;
+        self.note_locking(&guard);
+
+        // Another process may have converted it while this one waited.
+        if !format::is_v0(&self.path) {
+            return Ok(());
+        }
+
+        let renamed = migrate_v0::convert(&self.path).context(MigrateSnafu)?;
+        self.problems
+            .extend(renamed.into_iter().map(|file| Problem {
+                file,
+                kind: ProblemKind::MigrationSkipped,
+            }));
+
+        Ok(())
     }
 
     /// Lists a problem while the system can't lock the lock file.

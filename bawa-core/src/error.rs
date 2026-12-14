@@ -158,6 +158,15 @@ pub enum Error {
     ))]
     CatchUpFailed { failed: Vec<Error> },
 
+    /// Opening a state directory written by bawa 0.1, which is converted to
+    /// the current format, failed for the reason in `source`. The conversion
+    /// continues where it stopped the next time the directory is opened.
+    #[snafu(display("couldn't convert the state directory from bawa 0.1's format"))]
+    Migrate {
+        #[snafu(source(from(Error, Box::new)))]
+        source: Box<Error>,
+    },
+
     #[snafu(display("{name:?} can't be used as a name: {reason}"))]
     InvalidName {
         name: String,
@@ -255,8 +264,9 @@ impl fmt::Display for InvalidSaveFilePathReason {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Problem {
-    /// The state file, or the lock file for
-    /// [`LockingUnavailable`](ProblemKind::LockingUnavailable).
+    /// The state file, the lock file for
+    /// [`LockingUnavailable`](ProblemKind::LockingUnavailable), or the
+    /// renamed file for [`MigrationSkipped`](ProblemKind::MigrationSkipped).
     pub file: PathBuf,
     pub kind: ProblemKind,
 }
@@ -274,6 +284,12 @@ pub enum ProblemKind {
     /// directory without keeping other processes from changing it at the same
     /// time.
     LockingUnavailable,
+    /// A `.state` file written by bawa 0.1 couldn't be read while the state
+    /// directory was converted to the current format. It was renamed to
+    /// `.state.unreadable-v0`, the problem's file, and its folder started
+    /// over: entries in the order found on disk, nothing active. Listed until
+    /// the library is dropped.
+    MigrationSkipped,
 }
 
 impl ProblemKind {

@@ -116,6 +116,7 @@ dependencies = [
 name = "bawa-core"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "dirs",
  "foldhash 0.2.0",
  "notify-debouncer-full",

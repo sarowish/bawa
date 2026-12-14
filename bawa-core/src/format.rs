@@ -59,6 +59,13 @@
 //! hint: writers don't wait for it to reach the disk, and a record that can't
 //! be read or written is ignored. A record with a newer major version is
 //! ignored too, except that the next record continues its `sequence`.
+//!
+//! # The format of bawa 0.1
+//!
+//! bawa 0.1 stored the state of game and profile folders in `.state` files,
+//! encoded with bincode, and the name of the active game in a text file
+//! named `active_game` in the state directory. A state directory with such
+//! files and no `.state.json` of its own is converted when it's opened.
 
 use crate::{
     error::{
@@ -298,6 +305,37 @@ fn stamped<T: Serialize>(fields: &T) -> Vec<u8> {
     bytes.push(b'\n');
 
     bytes
+}
+
+/// The name of the state files of game and profile folders in bawa 0.1.
+pub(crate) const V0_STATE_FILE: &str = ".state";
+
+/// The name of the file in the state directory in which bawa 0.1 stored the
+/// active game's name.
+pub(crate) const V0_ACTIVE_GAME: &str = "active_game";
+
+/// Returns `true` if the state directory at `state_dir` is in bawa 0.1's
+/// format: it has no state file of its own, but has `active_game` or a
+/// `.state` file in a game or profile folder. Folders that can't be listed
+/// count as having no `.state` file.
+pub(crate) fn is_v0(state_dir: &Path) -> bool {
+    if state_dir.join(STATE_FILE).exists() {
+        return false;
+    }
+
+    state_dir.join(V0_ACTIVE_GAME).exists()
+        || subfolders(state_dir).any(|game| {
+            game.join(V0_STATE_FILE).exists()
+                || subfolders(&game).any(|profile| profile.join(V0_STATE_FILE).exists())
+        })
+}
+
+/// Returns the paths of the folders in the folder at `path`, leaving out
+/// hidden ones. Returns none if the folder can't be listed.
+fn subfolders(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    (fs::read_folder(path).unwrap_or_default().into_iter())
+        .filter(|item| item.is_folder)
+        .map(|item| path.join(item.name))
 }
 
 /// The name of the load record, in the state directory.

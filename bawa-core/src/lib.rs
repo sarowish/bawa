@@ -20,6 +20,7 @@ mod game;
 mod id;
 mod library;
 mod lock;
+mod migrate_v0;
 mod patch;
 mod position;
 mod preset;

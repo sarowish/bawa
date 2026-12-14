@@ -1,5 +1,7 @@
-//! Tests of catching up with [`SaveLibrary::catch_up`], given the work
-//! the watcher would hand over, so they don't wait for a real watcher.
+//! Tests that need the library's private parts: catching up with
+//! [`SaveLibrary::catch_up`], given the work the watcher would hand over, so
+//! they don't wait for a real watcher, and converting a state directory
+//! while another process holds the lock.
 
 use super::SaveLibrary;
 use crate::{
@@ -529,4 +531,21 @@ fn a_load_in_a_profile_that_was_not_read_is_not_reported_later() {
     library.catch_up().unwrap();
 
     assert_eq!(loads(&mut library), Vec::<String>::new());
+}
+
+#[test]
+fn a_conversion_that_cant_take_the_lock_fails_with_busy_and_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut library = SaveLibrary::open(dir.path()).unwrap();
+    wait_briefly(&mut library);
+    fs::write(dir.path().join("active_game"), "g\n").unwrap();
+
+    let other = LockFile::open(dir.path()).unwrap();
+    let guard = other.lock().unwrap();
+    let result = library.convert_v0();
+    drop(guard);
+
+    assert!(matches!(result, Err(Error::Busy)), "{result:?}");
+    assert!(dir.path().join("active_game").exists());
+    assert!(!dir.path().join(STATE_FILE).exists());
 }
