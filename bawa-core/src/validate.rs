@@ -9,12 +9,15 @@ use crate::{
 };
 use std::{fs, path::Path};
 
-/// Checks that `name` can be used for a new game, profile or entry.
+/// Checks that `name` can be used for a new game, profile or entry, and
+/// fails with [`Error::InvalidName`](crate::Error::InvalidName) if it can't.
+/// Operations that take a name check it too; this lets a frontend check a
+/// name as soon as it's entered. Whether the name is taken isn't checked.
 ///
 /// Besides the rules of every system, it applies the ones for names that
 /// Windows would change or read as something else without failing. The
 /// characters Windows refuses outright are left to Windows.
-pub(crate) fn validate_name(name: &str) -> Result<()> {
+pub fn validate_name(name: &str) -> Result<()> {
     match check_name(name, cfg!(windows)) {
         Some(reason) => InvalidNameSnafu { name, reason }.fail(),
         None => Ok(()),

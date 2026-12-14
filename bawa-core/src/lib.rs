@@ -9,6 +9,7 @@ pub use id::{EntryId, GameId, ProfileId};
 pub use library::{SaveLibrary, default_state_dir};
 pub use position::{Parent, Position};
 pub use preset::{Preset, presets};
+pub use validate::validate_name;
 
 mod change;
 mod entries;
