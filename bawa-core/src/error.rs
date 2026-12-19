@@ -35,6 +35,11 @@ pub enum Error {
     #[snafu(display("the {kind} no longer exists"))]
     StaleId { kind: IdKind },
 
+    /// Parsing a [`StoredEntryId`](crate::StoredEntryId) from text that isn't
+    /// one.
+    #[snafu(display("{text} isn't a stored entry id"))]
+    InvalidStoredEntryId { text: String },
+
     /// Finding a preset's save files: the system doesn't say where one of
     /// the user's folders is.
     #[snafu(display("couldn't find the user's {folder} folder"))]

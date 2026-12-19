@@ -73,6 +73,7 @@ use crate::{
         WriteStateFileSnafu,
     },
     fs,
+    id::StoredEntryId,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned, de::IgnoredAny};
 use serde_json::{Map, Value};
@@ -347,7 +348,7 @@ pub(crate) struct LoadedSave<'a> {
     pub game: &'a str,
     pub profile: &'a str,
     pub save: &'a str,
-    pub id: Option<Uuid>,
+    pub id: Option<StoredEntryId>,
 }
 
 /// Replaces the load record of the state directory at `state_dir` with one
@@ -366,7 +367,7 @@ pub(crate) fn record_load(state_dir: &Path, loaded: &LoadedSave<'_>) -> Option<u
         profile: &'a str,
         save: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<Uuid>,
+        id: Option<StoredEntryId>,
     }
 
     let path = state_dir.join(LOAD_RECORD);
@@ -388,13 +389,14 @@ pub(crate) fn record_load(state_dir: &Path, loaded: &LoadedSave<'_>) -> Option<u
 }
 
 /// A load record, read back. The fields are those described in the
-/// [module docs](self); `id` isn't needed.
+/// [module docs](self).
 #[derive(Deserialize)]
 pub(crate) struct LoadRecord {
     pub sequence: u64,
     pub game: String,
     pub profile: String,
     pub save: String,
+    pub id: Option<StoredEntryId>,
 }
 
 /// Reads the load record of the state directory at `state_dir`. Returns

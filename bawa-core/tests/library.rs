@@ -1,7 +1,8 @@
 mod common;
 
 use bawa_core::{
-    EntryId, Error, GameId, IdKind, ProblemKind, ProfileId, SaveLibrary, default_state_dir,
+    EntryId, Error, GameId, IdKind, ProblemKind, ProfileId, SaveLibrary, StoredEntryId,
+    default_state_dir,
 };
 use common::{Fixture, open_profile, state_file, top_level_names};
 use serde_json::json;
@@ -242,6 +243,35 @@ fn entries_renamed_and_moved_with_their_stored_ids_keep_their_ids() {
     library.read_profile(profile).unwrap();
 
     assert_eq!(entry_ids(&library, profile, ["h/f2", "h/f2/s"]), [f, s]);
+}
+
+#[test]
+fn an_entry_gets_a_stored_id_when_its_profile_is_written_and_is_found_by_it() {
+    let fixture = Fixture::new();
+    fixture.file("g/p/f/a").file("g/p/b");
+    fixture.state(
+        "g/p",
+        json!({ "entries": [{ "name": "f", "entries": [{ "name": "a", "id": uuid(1) }] }] }),
+    );
+    let (mut library, profile) = open_profile(&fixture, "g", "p");
+    let [a, b] = entry_ids(&library, profile, ["f/a", "b"]);
+    let stored = |n: u128| uuid(n).to_string().parse::<StoredEntryId>().unwrap();
+
+    let entries = library.entries(profile).unwrap();
+    assert_eq!(entries.get(a).unwrap().stored_id(), Some(stored(1)));
+    assert_eq!(entries.entry_by_stored_id(stored(1)), Some(a));
+    assert_eq!(entries.get(b).unwrap().stored_id(), None);
+    assert_eq!(entries.entry_by_stored_id(stored(2)), None);
+
+    library.set_active_save(b).unwrap();
+    let entries = library.entries(profile).unwrap();
+    let b_id = entries.get(b).unwrap().stored_id().unwrap();
+    assert_eq!(entries.entry_by_stored_id(b_id), Some(b));
+
+    let (library, profile) = open_profile(&fixture, "g", "p");
+    let [b] = entry_ids(&library, profile, ["b"]);
+    let entries = library.entries(profile).unwrap();
+    assert_eq!(entries.entry_by_stored_id(b_id), Some(b));
 }
 
 #[test]

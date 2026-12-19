@@ -307,8 +307,9 @@ impl SaveLibrary {
     /// [`LoadOrigin::Observed`](crate::LoadOrigin::Observed). The state
     /// directory only records the last load, so only the last one since the
     /// last call is reported, and only if its profile was read and the save
-    /// is still where it was loaded from. Loads made before the library was
-    /// opened aren't reported. In the rare case that the record was removed,
+    /// is still there: found by its stored id, or, if it had none, at the path
+    /// it was loaded from. Loads made before the library was opened aren't
+    /// reported. In the rare case that the record was removed,
     /// and the loads made since brought its count back to where this library
     /// last saw it, the last of them isn't reported either.
     ///
@@ -1138,6 +1139,11 @@ impl SaveLibrary {
     /// Reads the load record, and returns the save it names if the record
     /// changed since this library last wrote or saw it, and the save is in a
     /// profile that was read. Remembers the record either way.
+    ///
+    /// The save is found by its stored id if the record has one, so it's
+    /// found even if it was renamed or moved since it was loaded, and never
+    /// confused with another save that took its place. Otherwise it's found
+    /// by its path.
     fn observed_load(&mut self) -> Option<EntryRef> {
         let record = format::read_load_record(&self.path)?;
         if self.last_load == Some(record.sequence) {
@@ -1147,7 +1153,10 @@ impl SaveLibrary {
 
         let profile = (self.game_by_name(&record.game)?).profile_by_name(&record.profile)?;
         let entries = &profile.contents()?.entries;
-        let node = entry::find_by_path(entries, &record.save)?;
+        let node = match record.id {
+            Some(id) => entry::find_by_stored_id(entries, id)?,
+            None => entry::find_by_path(entries, &record.save)?,
+        };
 
         entries[node]
             .is_file()

@@ -22,10 +22,10 @@ fn reading_something_for_the_first_time_reports_nothing() {
 
 #[test]
 fn reading_a_profile_again_reports_what_another_process_changed() {
-    let [f, a, b, c, d, x] = [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
+    let [f, a, b, c, d, x, y] = [1, 2, 3, 4, 5, 6, 7].map(Uuid::from_u128);
     let fixture = Fixture::new();
     fixture.file("g/p/f/a").file("g/p/f/b").file("g/p/c");
-    fixture.file("g/p/d").file("g/p/x");
+    fixture.file("g/p/d").file("g/p/x").file("g/p/y");
     fixture.state(
         "g/p",
         json!({
@@ -35,6 +35,7 @@ fn reading_a_profile_again_reports_what_another_process_changed() {
                 { "name": "c", "id": c },
                 { "name": "d", "id": d },
                 { "name": "x", "id": x },
+                { "name": "y" },
             ],
         }),
     );
@@ -44,14 +45,17 @@ fn reading_a_profile_again_reports_what_another_process_changed() {
 
     fixture.remove("g/p/f").remove("g/p/c").remove("g/p/d");
     fixture.file("g/p/c2").file("g/p/h/d").file("g/p/e");
+    // `y` gets an id, and `x` loses its own, as if the file was edited by
+    // hand.
     fixture.state(
         "g/p",
         json!({
             "active_save": "h/d",
             "entries": [
-                { "name": "x", "id": x },
+                { "name": "x" },
                 { "name": "c2", "id": c },
                 { "name": "h", "entries": [{ "name": "d", "id": d }] },
+                { "name": "y", "id": y },
             ],
         }),
     );
@@ -63,9 +67,11 @@ fn reading_a_profile_again_reports_what_another_process_changed() {
             "entry removed f/b",
             "entry removed f/a",
             "entry removed f",
+            "stored id taken from x",
             "entry renamed c -> c2",
             "entry added h",
             "entry moved h/d",
+            "stored id given to y",
             "entry added e",
             "entries reordered at the top",
             "active save h/d",
@@ -157,6 +163,13 @@ fn deleting_the_active_profile_reports_its_entries_removed_first() {
 fn reordering_a_folder_reports_that_folder_and_moving_reports_the_entry() {
     let fixture = Fixture::new();
     fixture.file("g/p/f/a").file("g/p/f/b").file("g/p/s");
+    // With ids already stored, moving gives none, so it reports only the move.
+    let ids = [1, 2, 3, 4].map(Uuid::from_u128);
+    let entries = json!([
+        { "name": "f", "id": ids[0], "entries": [{ "name": "a", "id": ids[1] }, { "name": "b", "id": ids[2] }] },
+        { "name": "s", "id": ids[3] },
+    ]);
+    fixture.state("g/p", json!({ "entries": entries }));
     let (mut library, profile) = open_profile(&fixture, "g", "p");
     let [f, a, b, s] = ["f", "f/a", "f/b", "s"].map(|path| entry(&library, profile, path));
     library.track_changes(true);
@@ -177,4 +190,43 @@ fn reordering_a_folder_reports_that_folder_and_moving_reports_the_entry() {
         .move_entries([s], Position::Last(Parent::Folder(f)))
         .unwrap();
     assert_eq!(drain(&mut library, fixture.path()), ["entry moved f/s"]);
+}
+
+#[test]
+fn writing_a_profile_reports_the_ids_it_gives_and_a_removed_entry_carries_its_own() {
+    let fixture = Fixture::new();
+    fixture.file("g/p/s");
+    let (mut library, profile) = open_profile(&fixture, "g", "p");
+    let s = entry(&library, profile, "s");
+    library.track_changes(true);
+
+    // Writing the profile's state gives `s` an id. The new folder has one
+    // from the start, so it's only reported as added.
+    let f = library
+        .create_folder(Position::Last(Parent::Profile(profile)), "f")
+        .unwrap();
+    let [s_id, f_id] = {
+        let entries = library.entries(profile).unwrap();
+        [s, f].map(|id| entries.get(id).unwrap().stored_id())
+    };
+    assert!(s_id.is_some() && f_id.is_some());
+
+    let changes = library.drain_changes().collect::<Vec<_>>();
+    assert!(
+        matches!(
+            &changes[..],
+            [
+                Change::StoredIdChanged { entry: s_ref, old: None },
+                Change::EntryAdded(f_ref),
+            ] if (s_ref.id, s_ref.stored_id, f_ref.id, f_ref.stored_id) == (s, s_id, f, f_id)
+        ),
+        "{changes:?}"
+    );
+
+    library.delete_entries([s]).unwrap();
+    let changes = library.drain_changes().collect::<Vec<_>>();
+    assert!(
+        matches!(&changes[..], [Change::EntryRemoved(s_ref)] if s_ref.stored_id == s_id),
+        "{changes:?}"
+    );
 }

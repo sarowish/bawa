@@ -4,7 +4,7 @@ use crate::{
     entry::{self, Entry},
     error::Problem,
     game::Profile,
-    id::{EntryId, GameId, ProfileId},
+    id::{EntryId, GameId, ProfileId, StoredEntryId},
     library::SaveLibrary,
     position::Parent,
     tree::{NodeId, Tree},
@@ -44,6 +44,9 @@ pub struct EntryRef {
     /// `None` if a name on the way isn't valid UTF-8. See
     /// [`Entries::relative_path`](crate::Entries::relative_path).
     pub relative_path: Option<String>,
+    /// The id stored for the entry, if it had one. See
+    /// [`Entry::stored_id`](crate::Entry::stored_id).
+    pub stored_id: Option<StoredEntryId>,
 }
 
 /// A change to a library, collected while
@@ -100,6 +103,14 @@ pub enum Change {
     /// An entry was moved into another folder. The paths of the entries
     /// inside it changed too, without a change of their own.
     EntryMoved(EntryRef),
+    /// The id stored for an entry changed. It gets one when its profile's
+    /// state is first written with it, and loses it only if the state file is
+    /// edited by hand. `entry.stored_id` is the new id. An entry that already
+    /// has an id when it's added only reports [`EntryAdded`](Self::EntryAdded).
+    StoredIdChanged {
+        entry: EntryRef,
+        old: Option<StoredEntryId>,
+    },
     /// The order of the entries that were already there changed.
     EntriesReordered {
         parent: Parent,
@@ -279,6 +290,7 @@ pub(crate) fn entry_ref(tree: &Tree<Entry>, profile: ProfileId, node: NodeId) ->
         id: EntryId::new(profile, node),
         name: tree[node].name().to_owned(),
         relative_path: entry::relative_path(tree, node),
+        stored_id: tree[node].stored_id(),
     }
 }
 
@@ -457,6 +469,13 @@ fn entries_diff(
 
         if old.parent != entry.parent {
             changes.push(Change::EntryMoved(entry.entry.clone()));
+        }
+
+        if old.entry.stored_id != entry.entry.stored_id {
+            changes.push(Change::StoredIdChanged {
+                entry: entry.entry.clone(),
+                old: old.entry.stored_id,
+            });
         }
     }
 

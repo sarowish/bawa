@@ -511,6 +511,37 @@ fn a_load_record_that_cannot_be_read_or_is_newer_is_ignored() {
 }
 
 #[test]
+fn a_loaded_save_is_found_by_its_stored_id_not_its_path() {
+    let (dir, saves) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    loadable(dir.path(), saves.path(), &["g/p/s", "g/p/t"]);
+    let (mut library, _) = open(dir.path(), &["p"]);
+    let (mut other, other_profiles) = open(dir.path(), &["p"]);
+    let find = |library: &SaveLibrary, path| {
+        (library.entries(other_profiles[0]).unwrap())
+            .entry_by_path(path)
+            .unwrap()
+    };
+
+    // Making `s` active writes the profile's state, which gives both saves
+    // their ids. Renamed since it was loaded, `s` is still the save loaded.
+    load(&mut other, other_profiles[0], "s", true);
+    other.rename_entry(find(&other, "s"), "s2").unwrap();
+    pend_profile(&library, "p");
+    pend_load(&library);
+    library.catch_up().unwrap();
+    assert_eq!(loads(&mut library), ["active save s2", "Observed load s2"]);
+
+    // `t` is gone, and `s2` took its path, but wasn't the save loaded.
+    load(&mut other, other_profiles[0], "t", true);
+    other.delete_entries([find(&other, "t")]).unwrap();
+    other.rename_entry(find(&other, "s2"), "t").unwrap();
+    pend_profile(&library, "p");
+    pend_load(&library);
+    library.catch_up().unwrap();
+    assert_eq!(loads(&mut library), Vec::<String>::new());
+}
+
+#[test]
 fn a_load_in_a_profile_that_was_not_read_is_not_reported_later() {
     let (dir, saves) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     loadable(dir.path(), saves.path(), &["g/p/s", "g/q/s"]);

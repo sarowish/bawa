@@ -5,7 +5,7 @@ pub use error::{
     Error, IdKind, InvalidNameReason, InvalidSaveFilePathReason, Problem, ProblemKind, Result,
 };
 pub use game::{Game, Profile};
-pub use id::{EntryId, GameId, ProfileId};
+pub use id::{EntryId, GameId, ProfileId, StoredEntryId};
 pub use library::{SaveLibrary, default_state_dir};
 pub use position::{Parent, Position};
 pub use preset::{Preset, presets};

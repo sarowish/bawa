@@ -159,6 +159,14 @@ pub fn describe(change: &Change, root: &Path) -> String {
             )
         }
         Change::EntryMoved(entry) => format!("entry moved {}", path(&entry.relative_path)),
+        Change::StoredIdChanged { entry, old } => {
+            let what = match (old, entry.stored_id) {
+                (None, Some(_)) => "given to",
+                (Some(_), None) => "taken from",
+                _ => "changed for",
+            };
+            format!("stored id {what} {}", path(&entry.relative_path))
+        }
         Change::EntriesReordered {
             parent: Parent::Profile(_),
         } => "entries reordered at the top".to_owned(),

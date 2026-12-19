@@ -118,7 +118,13 @@ fn loading_copies_the_save_marks_it_active_and_records_it() {
     assert_eq!(library.entries(profile).unwrap().active_save(), Some(s));
     assert_eq!(
         drain(&mut library, fixture.path()),
-        ["active save f/s.sl2", "save loaded f/s.sl2"]
+        [
+            "stored id given to f",
+            "stored id given to f/s.sl2",
+            "stored id given to t",
+            "active save f/s.sl2",
+            "save loaded f/s.sl2",
+        ]
     );
 
     // Making the save active stored an id for it, which the record names.

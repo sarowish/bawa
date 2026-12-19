@@ -1,7 +1,7 @@
 use crate::{
     entry::{self, Entry},
     game::{Profile, ProfileContents},
-    id::{EntryId, ProfileId},
+    id::{EntryId, ProfileId, StoredEntryId},
     tree::{
         NodeId, Tree,
         traverse::{Edge, Traverse},
@@ -175,5 +175,11 @@ impl<'a> Entries<'a> {
     /// and joined with `/`.
     pub fn entry_by_path(&self, path: &str) -> Option<EntryId> {
         entry::find_by_path(self.tree, path).map(|node| self.id(node))
+    }
+
+    /// Returns the entry whose stored id is `id`. See [`StoredEntryId`] for
+    /// when entries have one.
+    pub fn entry_by_stored_id(&self, id: StoredEntryId) -> Option<EntryId> {
+        entry::find_by_stored_id(self.tree, id).map(|node| self.id(node))
     }
 }

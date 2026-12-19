@@ -2,6 +2,7 @@ use crate::{
     error::Result,
     format::{EntryState, LISTED_DEPTH, Unknown},
     fs,
+    id::StoredEntryId,
     tree::{NodeId, Tree},
 };
 use serde_json::{Map, Value};
@@ -20,10 +21,8 @@ pub struct Entry {
     /// stands for the profile's folder and is never handed out as an entry.
     name: OsString,
     is_folder: bool,
-    /// The id stored for the entry in the profile's state, if any. Unlike the
-    /// in-process [`EntryId`](crate::EntryId), it stays the same across
-    /// processes, and identifies the entry when it's read again after being
-    /// renamed or moved.
+    /// The id stored for the entry in the profile's state, if any. See
+    /// [`StoredEntryId`].
     id: Option<Uuid>,
     /// Data other apps keep about the entry in the profile's state.
     metadata: Map<String, Value>,
@@ -46,11 +45,6 @@ impl Entry {
         self.name = name;
     }
 
-    /// The id stored for the entry in the profile's state, if any.
-    pub(crate) fn stored_id(&self) -> Option<Uuid> {
-        self.id
-    }
-
     pub fn name(&self) -> &OsStr {
         &self.name
     }
@@ -61,6 +55,16 @@ impl Entry {
 
     pub fn is_file(&self) -> bool {
         !self.is_folder
+    }
+
+    /// Returns the id stored for the entry in its profile's state. It's
+    /// `None` until the state is written with the entry in it: by any library
+    /// creating, renaming, moving, deleting or importing entries in the
+    /// profile, or changing its active save. Entries whose path holds a name
+    /// that isn't valid UTF-8, and entries more than 32 folders deep, are left
+    /// out of the state, so they never get one.
+    pub fn stored_id(&self) -> Option<StoredEntryId> {
+        self.id.map(StoredEntryId::new)
     }
 }
 
@@ -260,6 +264,12 @@ pub(crate) fn find_by_path(tree: &Tree<Entry>, path: &str) -> Option<NodeId> {
     }
 
     Some(id)
+}
+
+/// Returns the entry whose stored id is `id`, if any.
+pub(crate) fn find_by_stored_id(tree: &Tree<Entry>, id: StoredEntryId) -> Option<NodeId> {
+    let root = tree.root()?;
+    (tree.descendants(root)).find(|node| tree[*node].stored_id() == Some(id))
 }
 
 /// Returns the names of the entry `node`'s ancestors below the root, then its
