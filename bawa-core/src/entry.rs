@@ -308,46 +308,68 @@ pub(crate) fn relative_path(tree: &Tree<Entry>, node: NodeId) -> Option<String> 
 /// Returns how the profile's state lists its entries: the top-level ones,
 /// each folder followed by its entries.
 ///
-/// Entries the state has no id for get a new one, which is kept for them, so
-/// it's the same the next time they're written. Entries whose names aren't
-/// valid UTF-8 can't be listed, and neither can entries deeper than
-/// [`LISTED_DEPTH`]: they're left out, with their descendants, and come after
-/// the listed ones when the profile is read again.
-pub(crate) fn to_states(tree: &mut Tree<Entry>) -> Vec<EntryState> {
+/// Entries the state has no id for are listed with a new one. The new ids
+/// are returned too, with the nodes they were given to, so they can be kept
+/// for the entries with [`keep_ids`] once the state is stored.
+///
+/// Entries whose names aren't valid UTF-8 can't be listed, and neither can
+/// entries deeper than [`LISTED_DEPTH`]: they're left out, with their
+/// descendants, and come after the listed ones when the profile is read
+/// again.
+pub(crate) fn to_states(tree: &Tree<Entry>) -> (Vec<EntryState>, Vec<(NodeId, Uuid)>) {
     let root = tree.root().expect("a profile's tree has a root");
-    states_below(tree, root, 1)
+    let mut new_ids = Vec::new();
+    let states = states_below(tree, root, 1, &mut new_ids);
+
+    (states, new_ids)
 }
 
 /// Returns how the profile's state lists the children of `parent`, which are
-/// `depth` folders deep, then their children.
-fn states_below(tree: &mut Tree<Entry>, parent: NodeId, depth: usize) -> Vec<EntryState> {
-    let children = tree.children(parent).collect::<Vec<_>>();
-    let mut states = Vec::with_capacity(children.len());
+/// `depth` folders deep, then their children. Adds the ids it gives to
+/// entries that had none to `new_ids`.
+fn states_below(
+    tree: &Tree<Entry>,
+    parent: NodeId,
+    depth: usize,
+    new_ids: &mut Vec<(NodeId, Uuid)>,
+) -> Vec<EntryState> {
+    let mut states = Vec::new();
 
-    for node in children {
-        let entry = tree.get_mut(node).expect("the node is in the tree");
+    for node in tree.children(parent) {
+        let entry = &tree[node];
         let Some(name) = entry.name.to_str().map(str::to_owned) else {
             continue;
         };
 
-        let id = *entry.id.get_or_insert_with(Uuid::now_v7);
-        let (metadata, unknown) = (entry.metadata.clone(), entry.unknown.clone());
-        let is_folder = entry.is_folder;
+        let id = entry.id.unwrap_or_else(|| {
+            let id = Uuid::now_v7();
+            new_ids.push((node, id));
+            id
+        });
 
-        let entries = (is_folder && depth < LISTED_DEPTH)
-            .then(|| states_below(tree, node, depth + 1))
+        let entries = (entry.is_folder && depth < LISTED_DEPTH)
+            .then(|| states_below(tree, node, depth + 1, new_ids))
             .filter(|entries| !entries.is_empty());
 
         states.push(EntryState {
             name,
             id: Some(id),
-            metadata,
+            metadata: entry.metadata.clone(),
             entries,
-            unknown,
+            unknown: entry.unknown.clone(),
         });
     }
 
     states
+}
+
+/// Keeps the ids [`to_states`] gave to entries of `tree` that had none. Call
+/// it only once the state listing them is stored: other processes can't know
+/// an id that wasn't, and give the entry another one.
+pub(crate) fn keep_ids(tree: &mut Tree<Entry>, new_ids: Vec<(NodeId, Uuid)>) {
+    for (node, id) in new_ids {
+        tree.get_mut(node).expect("the node is in the tree").id = Some(id);
+    }
 }
 
 #[cfg(test)]

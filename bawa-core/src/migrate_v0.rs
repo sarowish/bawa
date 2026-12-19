@@ -91,9 +91,9 @@ fn convert_profile(path: &Path, renamed: &mut Vec<PathBuf>) -> Result<()> {
         Old::Found(old) => old,
     };
 
-    let mut tree = entry::read_tree(path, old.entries)?;
+    let tree = entry::read_tree(path, old.entries)?;
     let active_save = (old.active_save_file).and_then(|stored| active_save(path, &stored, &tree));
-    let entries = entry::to_states(&mut tree);
+    let (entries, _) = entry::to_states(&tree);
 
     let state = ProfileState {
         active_save,

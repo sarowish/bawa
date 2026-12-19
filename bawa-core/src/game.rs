@@ -352,10 +352,10 @@ impl ProfileContents {
     /// folder.
     ///
     /// Entries are listed in their places, with an id: entries that had none
-    /// get one, kept for them from now on. Some entries can't be listed; see
-    /// [`entry::to_states`].
+    /// get one, kept for them if the file is written. Some entries can't be
+    /// listed; see [`entry::to_states`].
     pub(crate) fn write(&mut self, path: &Path) -> Result<()> {
-        let entries = entry::to_states(&mut self.entries);
+        let (entries, new_ids) = entry::to_states(&self.entries);
         let active_save =
             (self.active_save).and_then(|node| entry::relative_path(&self.entries, node));
 
@@ -366,7 +366,10 @@ impl ProfileContents {
             ..ProfileState::default()
         };
 
-        format::write(&path.join(STATE_FILE), &state)
+        format::write(&path.join(STATE_FILE), &state)?;
+        entry::keep_ids(&mut self.entries, new_ids);
+
+        Ok(())
     }
 }
 

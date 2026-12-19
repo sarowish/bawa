@@ -267,6 +267,43 @@ fn a_save_in_a_folder_whose_name_isnt_utf8_cant_be_made_active() {
     assert!(!fixture.path().join(state_file("g/p")).exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_entry_listed_by_another_library_after_a_failed_write_keeps_its_id() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let fixture = Fixture::new();
+    fixture.file("g/p/s");
+    let (mut library, profile) = open_profile(&fixture, "g", "p");
+    let s = entry(&library, profile, "s");
+
+    // State files are written through a temporary file in their folder.
+    let folder = fixture.path().join("g/p");
+    let set_mode = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    if fs::write(folder.join("probe"), "").is_ok() {
+        // Running as root, which ignores permissions.
+        set_mode(0o755);
+        return;
+    }
+
+    let result = library.set_active_save(s);
+    set_mode(0o755);
+    assert!(
+        matches!(result, Err(Error::WriteStateFile { .. })),
+        "{result:?}"
+    );
+
+    // The other library lists `s` with an id of its own.
+    let (mut other, other_profile) = open_profile(&fixture, "g", "p");
+    other
+        .set_active_save(entry(&other, other_profile, "s"))
+        .unwrap();
+    library.read_profile(profile).unwrap();
+
+    assert_eq!(entry(&library, profile, "s"), s);
+}
+
 /// Returns how many folders deep `entries`, a state file's listing, goes,
 /// counting top-level entries as depth 1.
 fn listed_depth(entries: &Value) -> usize {
