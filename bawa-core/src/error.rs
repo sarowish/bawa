@@ -76,9 +76,20 @@ pub enum Error {
     #[snafu(display("{} already exists", path.display()))]
     NameTaken { path: PathBuf },
 
-    /// Only names that are valid UTF-8 can be stored as active.
-    #[snafu(display("{} isn't valid UTF-8, so it can't be made active", name.display()))]
+    /// Only names that are valid UTF-8 can be stored in a state file: as the
+    /// active game, profile or save, or on the path of an entry whose metadata
+    /// is set.
+    #[snafu(display("{} isn't valid UTF-8, so it can't be stored", name.display()))]
     NotUtf8 { name: OsString },
+
+    /// A profile's state file only lists entries down to 32 folders deep, so
+    /// nothing can be stored for the entries in a folder that's 32 folders
+    /// deep.
+    #[snafu(display(
+        "nothing can be stored for entries in {}, since it's 32 folders deep",
+        folder.display()
+    ))]
+    TooDeepToList { folder: PathBuf },
 
     #[snafu(display("couldn't create the folder {}", path.display()))]
     CreateFolder { path: PathBuf, source: io::Error },

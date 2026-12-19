@@ -9,6 +9,7 @@ use crate::{
     position::Parent,
     tree::{NodeId, Tree},
 };
+use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -90,6 +91,9 @@ pub enum Change {
         profile: Option<ProfileRef>,
     },
 
+    /// An entry was added. It may already have metadata, which
+    /// [`Entry::metadata`](crate::Entry::metadata) returns. Only later changes
+    /// to it are reported, as [`MetadataChanged`](Self::MetadataChanged).
     EntryAdded(EntryRef),
     /// An entry was removed. A removed folder's entries are removed before
     /// it, deepest first.
@@ -110,6 +114,13 @@ pub enum Change {
     StoredIdChanged {
         entry: EntryRef,
         old: Option<StoredEntryId>,
+    },
+    /// The metadata of an entry changed, through
+    /// [`SaveLibrary::update_metadata`] or in another library. `metadata` is
+    /// the entry's metadata after the change.
+    MetadataChanged {
+        entry: EntryRef,
+        metadata: Map<String, Value>,
     },
     /// The order of the entries that were already there changed.
     EntriesReordered {
@@ -229,6 +240,7 @@ struct EntrySnapshot {
     entry: EntryRef,
     node: NodeId,
     parent: NodeId,
+    metadata: Map<String, Value>,
 }
 
 impl Snapshot {
@@ -268,6 +280,7 @@ impl ProfileSnapshot {
                         entry: entry_ref(tree, profile.id(), node),
                         node,
                         parent: tree[node].parent().expect("only the root has no parent"),
+                        metadata: tree[node].metadata().clone(),
                     })
                     .collect(),
                 active_save: contents.active_save,
@@ -475,6 +488,13 @@ fn entries_diff(
             changes.push(Change::StoredIdChanged {
                 entry: entry.entry.clone(),
                 old: old.entry.stored_id,
+            });
+        }
+
+        if old.metadata != entry.metadata {
+            changes.push(Change::MetadataChanged {
+                entry: entry.entry.clone(),
+                metadata: entry.metadata.clone(),
             });
         }
     }

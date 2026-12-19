@@ -117,7 +117,9 @@ pub(crate) fn persist(temp: NamedTempFile, path: &Path) -> io::Result<()> {
 ///
 /// Nothing is replaced, even if another process creates a file under one of
 /// the names meanwhile: the next name is tried instead. Fails with
-/// [`io::ErrorKind::AlreadyExists`] if every name is taken.
+/// [`io::ErrorKind::AlreadyExists`] if every name is taken. If the move can't
+/// be made to reach the disk, the moved file is removed again, if it can be,
+/// so a failure leaves nothing behind.
 pub(crate) fn persist_under_free_name(
     mut temp: NamedTempFile,
     folder: &Path,
@@ -126,7 +128,10 @@ pub(crate) fn persist_under_free_name(
     for name in names {
         match temp.persist_noclobber(folder.join(&name)) {
             Ok(_) => {
-                sync_folder(folder)?;
+                if let Err(error) = sync_folder(folder) {
+                    let _ = fs::remove_file(folder.join(&name));
+                    return Err(error);
+                }
                 return Ok(name);
             }
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => temp = error.file,

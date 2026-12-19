@@ -12,7 +12,8 @@ use crate::{
     format::{self, LoadedSave, RootState, STATE_FILE, Unknown},
     fs,
     game::{self, Game, Profile, ProfileContents},
-    id::{EntryId, GameId, ProfileId},
+    id::{EntryId, GameId, ProfileId, StoredEntryId},
+    import::ImportOptions,
     lock::{Guard, LockFile},
     migrate_v0, patch,
     position::{Parent, Place, Position},
@@ -20,6 +21,7 @@ use crate::{
     validate::{ensure_outside_state_dir, validate_name, validate_save_file_path},
     watch::{self, Pending, Rename, Shared, Watcher},
 };
+use serde_json::{Map, Value};
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use std::{
     collections::HashSet,
@@ -957,14 +959,99 @@ impl SaveLibrary {
             .inspect_err(|_| contents.active_save = previous)
     }
 
+    /// Changes the entry's metadata with `f`, and returns the entry's stored
+    /// id, which it has from then on. See
+    /// [`Entry::metadata`](crate::Entry::metadata).
+    ///
+    /// `f` is given the metadata as it's stored when it runs, so changes
+    /// other libraries made since this one last read the profile are kept,
+    /// and a change that depends on what's there, like a count, doesn't lose
+    /// another library's change. It changes any number of keys in one write.
+    /// It runs while the state directory is locked, so it should be quick:
+    /// other libraries wait for it, and fail with
+    /// [`Error::Busy`](crate::Error::Busy) if it takes too long. For the same
+    /// reason, using another library inside `f` fails.
+    ///
+    /// Nothing is written if `f` leaves the metadata as it was and the entry
+    /// already has a stored id. If `f` panics, or the state can't be written,
+    /// the metadata stays as it was.
+    ///
+    /// Fails with [`Error::NotUtf8`](crate::Error::NotUtf8) if a name on the
+    /// entry's path isn't valid UTF-8, or with
+    /// [`Error::TooDeepToList`](crate::Error::TooDeepToList) if the entry is
+    /// more than 32 folders deep, since the profile's state can't list it.
+    pub fn update_metadata(
+        &mut self,
+        id: EntryId,
+        f: impl FnOnce(&mut Map<String, Value>),
+    ) -> Result<StoredEntryId> {
+        let profile = id.profile();
+        let game = self.profile(profile)?.game();
+
+        self.changing(
+            |library| library.read_profile_again(profile, game),
+            |library| {
+                let path = library.profile_path(profile)?;
+                let contents = library.contents(profile)?;
+                let node = find_entry(contents, id)?;
+                entry::ensure_listable(&contents.entries, node, &path)?;
+
+                let entry = &contents.entries[node];
+                let mut metadata = entry.metadata().clone();
+                f(&mut metadata);
+
+                if let Some(stored_id) = entry.stored_id()
+                    && metadata == *entry.metadata()
+                {
+                    return Ok(stored_id);
+                }
+
+                library.ensure_writable(&path.join(STATE_FILE))?;
+
+                let contents = library.contents_mut(profile)?;
+                let entry = (contents.entries.get_mut(node)).expect("the entry is in the profile");
+                let previous = entry.replace_metadata(metadata);
+
+                if let Err(error) = contents.write(&path) {
+                    let entry =
+                        (contents.entries.get_mut(node)).expect("the entry is in the profile");
+                    entry.replace_metadata(previous);
+                    return Err(error);
+                }
+
+                let stored_id = contents.entries[node].stored_id();
+                Ok(stored_id.expect("writing the profile's state gave the entry an id"))
+            },
+        )
+    }
+
     /// Copies the game's save file into the profile at `at`, and returns the
-    /// new save's id. The profile is read if it wasn't.
+    /// new save's id. The profile is read if it wasn't. This is
+    /// [`import_save_with`](Self::import_save_with) without options.
+    pub fn import_save(&mut self, at: Position) -> Result<EntryId> {
+        self.import_save_with(at, ImportOptions::new())
+    }
+
+    /// Copies the game's save file into the profile at `at`, as `options`
+    /// say, and returns the new save's id. The profile is read if it wasn't.
     ///
     /// The save gets the name of the game's save file, or, if something in
     /// the folder has that name, the first free number before the last
     /// extension, like `ER0000 (2).sl2`. Nothing is replaced, even if another
     /// program creates a file meanwhile.
-    pub fn import_save(&mut self, at: Position) -> Result<EntryId> {
+    ///
+    /// If the profile's state can't be written, the copy is removed again, so
+    /// an error means nothing was imported. Only if removing it fails too, or
+    /// the program stops before the state is written, does the save stay, like
+    /// a file another program added.
+    ///
+    /// With metadata, fails before copying anything if the save couldn't be
+    /// listed in the profile's state, which would lose the metadata: with
+    /// [`Error::NotUtf8`](crate::Error::NotUtf8) if a name on the folder's
+    /// path isn't valid UTF-8, or with
+    /// [`Error::TooDeepToList`](crate::Error::TooDeepToList) if the folder is
+    /// 32 folders deep.
+    pub fn import_save_with(&mut self, at: Position, options: ImportOptions) -> Result<EntryId> {
         let profile = at.profile();
         let game = self.profile(profile)?.game();
 
@@ -989,6 +1076,9 @@ impl SaveLibrary {
                 let contents = library.contents_mut(profile)?;
                 let entries = &mut contents.entries;
                 let parent = place.parent(entries);
+                if !options.metadata.is_empty() {
+                    entry::ensure_listable_in(entries, parent, &path)?;
+                }
                 let folder = entry::path(entries, parent, &path);
 
                 let copy_failed = |error| {
@@ -999,9 +1089,17 @@ impl SaveLibrary {
                 let name = fs::persist_under_free_name(temp, &folder, fs::numbered_names(name))
                     .map_err(copy_failed)?;
 
-                let node = entries.append_value(parent, Entry::new(name.into(), false));
+                let mut save = Entry::new(name.clone().into(), false);
+                save.replace_metadata(options.metadata);
+                let node = entries.append_value(parent, save);
                 place.put(entries, node);
-                contents.write(&path)?;
+
+                if let Err(error) = contents.write(&path) {
+                    if std::fs::remove_file(folder.join(&name)).is_ok() {
+                        contents.entries.remove(node);
+                    }
+                    return Err(error);
+                }
 
                 Ok(EntryId::new(profile, node))
             },

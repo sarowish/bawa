@@ -6,6 +6,7 @@ pub use error::{
 };
 pub use game::{Game, Profile};
 pub use id::{EntryId, GameId, ProfileId, StoredEntryId};
+pub use import::ImportOptions;
 pub use library::{SaveLibrary, default_state_dir};
 pub use position::{Parent, Position};
 pub use preset::{Preset, presets};
@@ -19,6 +20,7 @@ mod format;
 mod fs;
 mod game;
 mod id;
+mod import;
 mod library;
 mod lock;
 mod migrate_v0;

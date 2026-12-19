@@ -167,6 +167,13 @@ pub fn describe(change: &Change, root: &Path) -> String {
             };
             format!("stored id {what} {}", path(&entry.relative_path))
         }
+        Change::MetadataChanged { entry, metadata } => {
+            format!(
+                "metadata of {} {}",
+                path(&entry.relative_path),
+                serde_json::Value::Object(metadata.clone())
+            )
+        }
         Change::EntriesReordered {
             parent: Parent::Profile(_),
         } => "entries reordered at the top".to_owned(),

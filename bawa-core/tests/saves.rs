@@ -79,6 +79,40 @@ fn an_imported_save_takes_the_first_free_name_where_asked() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_save_whose_import_fails_isnt_left_behind() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fixture.folder("g/p/f");
+    let _save_file = SaveFile::new(&fixture, "g", "new");
+    let (mut library, profile) = open_profile(&fixture, "g", "p");
+    let f = entry(&library, profile, "f");
+
+    // State files are written through a temporary file in their folder, so
+    // the profile's state can't be written, but the save can still be copied
+    // into `f`.
+    let folder = fixture.path().join("g/p");
+    let set_mode = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    if fs::write(folder.join("probe"), "").is_ok() {
+        // Running as root, which ignores permissions.
+        set_mode(0o755);
+        return;
+    }
+
+    let result = library.import_save(Position::First(Parent::Folder(f)));
+    set_mode(0o755);
+
+    assert!(
+        matches!(result, Err(Error::WriteStateFile { .. })),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_dir(folder.join("f")).unwrap().count(), 0);
+    assert_eq!(listing(&library, profile), ["f"]);
+}
+
 #[test]
 fn a_replaced_save_keeps_its_id_and_metadata() {
     let fixture = Fixture::new();

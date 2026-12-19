@@ -1,11 +1,12 @@
 use crate::{
-    error::Result,
+    error::{NotUtf8Snafu, Result, TooDeepToListSnafu},
     format::{EntryState, LISTED_DEPTH, Unknown},
     fs,
     id::StoredEntryId,
     tree::{NodeId, Tree},
 };
 use serde_json::{Map, Value};
+use snafu::ensure;
 use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
@@ -65,6 +66,26 @@ impl Entry {
     /// out of the state, so they never get one.
     pub fn stored_id(&self) -> Option<StoredEntryId> {
         self.id.map(StoredEntryId::new)
+    }
+
+    /// Returns the data apps keep about the entry in its profile's state, by
+    /// key. Change it with
+    /// [`SaveLibrary::update_metadata`](crate::SaveLibrary::update_metadata).
+    ///
+    /// To keep apps from using the same key for different things, start keys
+    /// with your app's name and a dot, like `myapp.notes`. Keys come in no
+    /// particular order.
+    ///
+    /// The metadata is stored with the entry's [stored id](Self::stored_id),
+    /// and stays with the entry as long as the id does. It's empty for an
+    /// entry without one.
+    pub fn metadata(&self) -> &Map<String, Value> {
+        &self.metadata
+    }
+
+    /// Replaces the entry's metadata, and returns what it was.
+    pub(crate) fn replace_metadata(&mut self, metadata: Map<String, Value>) -> Map<String, Value> {
+        mem::replace(&mut self.metadata, metadata)
     }
 }
 
@@ -293,6 +314,38 @@ pub(crate) fn non_utf8_name(tree: &Tree<Entry>, node: NodeId) -> Option<OsString
     (names(tree, node).into_iter())
         .find(|name| name.to_str().is_none())
         .map(OsStr::to_owned)
+}
+
+/// Fails unless the entry `node` is listed when the profile's state is
+/// written, which what's stored for it needs. `profile` is the profile's
+/// folder.
+pub(crate) fn ensure_listable(tree: &Tree<Entry>, node: NodeId, profile: &Path) -> Result<()> {
+    if let Some(name) = non_utf8_name(tree, node) {
+        return NotUtf8Snafu { name }.fail();
+    }
+
+    let parent = tree[node].parent().expect("an entry has a parent");
+    ensure_listable_in(tree, parent, profile)
+}
+
+/// Fails unless an entry with a valid UTF-8 name in the folder `parent`, or
+/// at the top level for the root, is listed when the profile's state is
+/// written. `profile` is the profile's folder.
+pub(crate) fn ensure_listable_in(tree: &Tree<Entry>, parent: NodeId, profile: &Path) -> Result<()> {
+    if let Some(name) = non_utf8_name(tree, parent) {
+        return NotUtf8Snafu { name }.fail();
+    }
+
+    // The folder is as many folders deep as it has ancestors, the root
+    // included, and its entries one more.
+    ensure!(
+        tree.ancestors(parent).count() < LISTED_DEPTH,
+        TooDeepToListSnafu {
+            folder: path(tree, parent, profile)
+        }
+    );
+
+    Ok(())
 }
 
 /// Returns the path of the entry `node`, or of the profile's folder for the
